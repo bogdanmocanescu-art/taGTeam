@@ -79,6 +79,14 @@ def new_turn_since(tp, offset):
     return any(k in new for k in (b'"type":"user"', b'"type": "user"', b'queue-operation', b'queued_command', b'"tool_use"'))
 
 
+def wake():
+    """A blanked screen (screensaver on, monitor off) has no active window, so nothing can be typed. A one-pixel
+    mouse nudge wakes it, as the user would. On a locked screen it only shows the lock prompt: the window checks in
+    type_now() then keep every key out of it, and the typer waits."""
+    xdo('mousemove_relative', '--', '1', '0'); xdo('mousemove_relative', '--', '-1', '0')
+    time.sleep(1)
+
+
 def type_now(title, tty, seq, quiet, left=0):
     """One attempt under the typing lock: ('typed' | 'retry', characters of ours left in the input box).
     Before each key: the active window is still ours and still shows this terminal's tab (title), and quiet() holds.
@@ -87,6 +95,8 @@ def type_now(title, tty, seq, quiet, left=0):
     (BackSpace x left); if that fails, it stops and retries later rather than type on top of the leftovers."""
     def ours(w):
         return xdo('getactivewindow') == w and xdo('getactivewindow', 'getwindowname') == title and quiet()
+    if xdo('getactivewindow') is None:                                          # screen blanked: no active window
+        wake(); return 'retry', left
     with open(tty, 'w') as t: t.write(f'\033]0;{title}\007'); t.flush()        # invisible: tab title only
     time.sleep(0.3)
     wins = (xdo('search', '--name', f'^{title}$') or '').split()

@@ -98,6 +98,10 @@ window switch in between can still catch a key. `xdotool` cannot send keys to a 
 auto-clear briefly takes focus and gives it back, and keys you type during that second can mix with its keys. It
 does not watch your keyboard or mouse.
 
+Away from the keyboard: when the screen has blanked, there is no window to type into, so auto-clear moves the
+mouse by one pixel to wake it, then types. On a locked screen this only brings up the lock prompt; no key is sent
+there, and auto-clear keeps waiting until you unlock or it gives up.
+
 ## Savings report
 
 ```

@@ -214,6 +214,20 @@ class AutoClearTest(unittest.TestCase):
         self.assertFalse(ac.arm_continue(1, pp))
         self.assertEqual(len(self.launched), 1)
 
+    def test_blank_screen_is_woken_then_typed(self):
+        fx = FakeX(); fx.active = None
+        real = fx.__call__
+        def x(*a):
+            if a[0] == 'mousemove_relative': fx.active = 'PREV'
+            return real(*a) if fx.active is not None or a[0] != 'getactivewindow' else None
+        tty = os.path.join(self.d, 'tty'); self.write(tty, '')
+        with mock.patch.object(ac, 'xdo', x), mock.patch.object(ac.time, 'sleep', lambda s: None):
+            self.assertEqual(ac.type_now(TITLE, tty, ac.CLEAR_KEYS, lambda: True), ('retry', 0), 'asleep: wake, type nothing')
+            self.assertEqual(fx.keys(), [])
+            self.assertIn(('mousemove_relative', '--', '1', '0'), fx.calls)
+            self.assertEqual(ac.type_now(TITLE, tty, ac.CLEAR_KEYS, lambda: True), ('typed', 0), 'awake: typed')
+        self.assertEqual(fx.keys(), KEYS)
+
     def test_cli_branches(self):
         with mock.patch.object(ac, 'type_continue', lambda *a: ('continue',) + a), \
                 mock.patch.object(ac, 'type_clear', lambda *a: ('clear',) + a), mock.patch.object(ac, 'stop_hook', lambda: 'stop'):
