@@ -221,12 +221,29 @@ class AutoClearTest(unittest.TestCase):
             if a[0] == 'mousemove_relative': fx.active = 'PREV'
             return real(*a) if fx.active is not None or a[0] != 'getactivewindow' else None
         tty = os.path.join(self.d, 'tty'); self.write(tty, '')
-        with mock.patch.object(ac, 'xdo', x), mock.patch.object(ac.time, 'sleep', lambda s: None):
+        logged = []; ac._woke.clear()
+        with mock.patch.object(ac, 'xdo', x), mock.patch.object(ac.time, 'sleep', lambda s: None), \
+                mock.patch.object(ac, 'log', lambda e, **k: logged.append((e, k))):
             self.assertEqual(ac.type_now(TITLE, tty, ac.CLEAR_KEYS, lambda: True), ('retry', 0), 'asleep: wake, type nothing')
+            self.assertEqual([e for e, _ in logged], ['wake_nudged'], 'the wake is logged')
+            self.assertTrue(logged[0][1]['woke'])
             self.assertEqual(fx.keys(), [])
             self.assertIn(('mousemove_relative', '--', '1', '0'), fx.calls)
             self.assertEqual(ac.type_now(TITLE, tty, ac.CLEAR_KEYS, lambda: True), ('typed', 0), 'awake: typed')
         self.assertEqual(fx.keys(), KEYS)
+
+    def test_dark_screen_logs_once_until_it_wakes(self):
+        fx = FakeX(); fx.active = None; logged = []; ac._woke.clear()
+        def x(*a):
+            return None if a[0] == 'getactivewindow' and fx.active is None else fx(*a)
+        tty = os.path.join(self.d, 'tty'); self.write(tty, '')
+        with mock.patch.object(ac, 'xdo', x), mock.patch.object(ac.time, 'sleep', lambda s: None), \
+                mock.patch.object(ac, 'log', lambda e, **k: logged.append(k)):
+            for _ in range(5): ac.type_now(TITLE, tty, ac.CLEAR_KEYS, lambda: True)
+            self.assertEqual([k['woke'] for k in logged], [False], 'stays dark: one line, not one per second')
+            fx.active = 'PREV'; ac.wake(TITLE)
+            self.assertEqual([k['woke'] for k in logged], [False, True], 'then the wake that worked')
+        self.assertEqual(fx.keys(), [])
 
     def test_cli_branches(self):
         with mock.patch.object(ac, 'type_continue', lambda *a: ('continue',) + a), \

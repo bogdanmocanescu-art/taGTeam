@@ -79,12 +79,22 @@ def new_turn_since(tp, offset):
     return any(k in new for k in (b'"type":"user"', b'"type": "user"', b'queue-operation', b'queued_command', b'"tool_use"'))
 
 
-def wake():
+_woke = {}
+
+
+def wake(title):
     """A blanked screen (screensaver on, monitor off) has no active window, so nothing can be typed. A one-pixel
     mouse nudge wakes it, as the user would. On a locked screen it only shows the lock prompt: the window checks in
-    type_now() then keep every key out of it, and the typer waits."""
+    type_now() then keep every key out of it, and the typer waits.
+    Logs wake_nudged with whether a window came back: the first nudge per typer and the first one that woke it,
+    so a screen that stays dark does not log every second for 10 minutes."""
     xdo('mousemove_relative', '--', '1', '0'); xdo('mousemove_relative', '--', '-1', '0')
     time.sleep(1)
+    woke = xdo('getactivewindow') is not None
+    if woke not in _woke.setdefault(title, set()) and (woke or not _woke[title]):
+        _woke[title].add(woke)
+        tail = title.rsplit('-', 1)[-1]
+        log('wake_nudged', target=int(tail) if tail.isdigit() else title, woke=woke)
 
 
 def type_now(title, tty, seq, quiet, left=0):
@@ -96,7 +106,7 @@ def type_now(title, tty, seq, quiet, left=0):
     def ours(w):
         return xdo('getactivewindow') == w and xdo('getactivewindow', 'getwindowname') == title and quiet()
     if xdo('getactivewindow') is None:                                          # screen blanked: no active window
-        wake(); return 'retry', left
+        wake(title); return 'retry', left
     with open(tty, 'w') as t: t.write(f'\033]0;{title}\007'); t.flush()        # invisible: tab title only
     time.sleep(0.3)
     wins = (xdo('search', '--name', f'^{title}$') or '').split()
