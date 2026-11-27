@@ -12,12 +12,15 @@ the actual request, each at its own tier and speed (cache-read rate). Overhead p
 session's prefix into the cache (cache-write minus cache-read rate on the first turn's cache_creation tokens) plus
 writing the handover (handover chars / 4 as output tokens). Net = gross - overhead. No price = left blank.
 
-Usage: tagteam-savings.py [--root ~/.claude] [--out FILE]   (default out: <root>/hooks/state/tagteam-savings.html)
+Usage: tagteam-savings.py [--root ~/.claude] [--out FILE] [--prices FILE]
+         writes the page once (default out: <root>/hooks/state/tagteam-savings.html); rerun it to refresh
        tagteam-savings.py --serve [PORT]   local monitor on http://127.0.0.1:PORT (default 8765), rebuilt on every load
+Prices come from tagteam-prices.json next to this script unless --prices names another file.
 """
 import argparse, datetime, glob, html, json, os, re, sys, tempfile
-os.umask(0o077)   # the report lists sessions, paths and spend: owner-only (review 11-27b)
+os.umask(0o077)   # the report lists sessions, paths and spend: owner-only
 
+PRICES = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'tagteam-prices.json')   # ships next to this script
 PREV_RE = re.compile(r'Previous transcript: (/[^\s"\\]+?\.jsonl)')
 
 
@@ -28,7 +31,7 @@ def find_transcript(root, sid):
 
 def turns(path):
     """Main-chain assistant turns in order: [(ctx, model, usage)], one per API message id. The same id is logged once
-    per content block and a later record can carry the final usage: the LAST record wins (review 11-27 #14)."""
+    per content block and a later record can carry the final usage: the LAST record wins."""
     seen = {}
     try: f = open(path, errors='replace')
     except OSError: return []
@@ -59,14 +62,18 @@ def prev_from_transcript(path):
 
 def prev_from_state(root, e):
     """Older log lines lack prev: the terminal's state file still holds it while that session is its latest."""
-    try: st = json.load(open(os.path.join(root, 'hooks', 'state', f"session-pid-{e.get('pid')}.json")))
+    try: st = read_json(os.path.join(root, 'hooks', 'state', f"session-pid-{e.get('pid')}.json"))
     except (OSError, ValueError): return None
     pv = st.get('prev') if isinstance(st, dict) and st.get('sid') == e['sid'] else None
     return pv.get('tp') if isinstance(pv, dict) else None
 
 
+def read_json(path):
+    with open(path) as f: return json.load(f)
+
+
 def load_prices(path):
-    try: p = json.load(open(path))
+    try: p = read_json(path)
     except (OSError, ValueError): return {}, 'missing'
     rates = p.get('cache_read_per_mtok') if isinstance(p, dict) else None
     if not isinstance(rates, dict): return {}, 'no cache_read_per_mtok'
@@ -85,28 +92,41 @@ def log_lines(root):
             with open(os.path.join(root, 'hooks', 'state', n), errors='replace') as fh: yield from fh
         except OSError: pass
 
+
+def prerelease(e):
+    """Compatibility for logs written before the first release, which had a second delivery path (a 'wake') and a
+    typer that stood down on keyboard use. Translates such a line into current events: [] drops it. Current lines
+    pass through unchanged."""
+    ev, why = e.get('event'), str(e.get('why') or '')
+    if ev == 'wake_confirmed': return [dict(e, event='inject_ok'), dict(e, event='auto_continue_typed')]
+    if ev in ('rewake_ok', 'rewake_emitted', 'inject_wake_lost'): return []   # unconfirmed or superseded: no delivery
+    if ev in ('auto_clear_gave_up', 'auto_continue_gave_up') and re.search(r'keyboard|keys typed|owner', why):
+        return [dict(e, why='you were typing or using the mouse')]
+    return [e]
+
+
+def read_events(root):
+    """Every handover.log event as a dict, oldest first, with older event names translated (prerelease)."""
+    out = []
+    for line in log_lines(root):
+        try: e = json.loads(line)
+        except ValueError: continue
+        if isinstance(e, dict): out += prerelease(e)
+    return out
+
+
 def collect(root):
     """One row per /clear (terminal pid + new session). Clears whose loader failed are rows too, marked unmeasured."""
     rows = []
-    events = []
-    try:
-        for line in log_lines(root):
-            try: e = json.loads(line)
-            except ValueError: continue
-            if isinstance(e, dict): events.append(e)
-    except OSError: pass
+    events = read_events(root)
     ev_by_sid = {}
     for e in events:
         if e.get('sid'): ev_by_sid.setdefault(e['sid'], set()).add(e.get('event'))
     def how(sid):
-        """Only confirmed deliveries count. The first prompt is the delivery path since 11-27b; older rows may carry
-        the retired wake's events: a wake counts as delivered only once confirmed (wake_confirmed), never on emission."""
+        """How the handover reached the new session. Only a confirmed delivery (inject_ok) counts."""
         k = ev_by_sid.get(sid, set())
-        if 'wake_confirmed' in k: return 'auto (wake, confirmed)'
         if 'inject_ok' in k and 'auto_continue_typed' in k: return 'auto (continue typed)'
-        if 'inject_ok' in k:
-            return 'first prompt' + (' (wake lost)' if 'inject_wake_lost' in k else ' (rebuilt there)' if 'inject_rebuilt' in k else '')
-        if k & {'rewake_ok', 'rewake_emitted'}: return 'wake sent, delivery unconfirmed'
+        if 'inject_ok' in k: return 'first prompt' + (' (rebuilt there)' if 'inject_rebuilt' in k else '')
         return 'not delivered'
     done = set()
     for i, e in enumerate(events):
@@ -151,7 +171,7 @@ def cr_cost(n, v):
 
 def price(r, rates):
     """Gross USD not spent: per turn after the clear, a request of `before` tokens minus the actual request, both
-    priced in full at their own tier (review 11-27 #11). None when any contributing turn has no price or is not
+    priced in full at their own tier. None when any contributing turn has no price or is not
     standard speed (fast mode has other rates)."""
     if r['saved'] is None: return None
     total = 0.0
@@ -190,7 +210,7 @@ def overhead(r, full):
 
 
 def load_rates(path):
-    try: p = json.load(open(path))
+    try: p = read_json(path)
     except (OSError, ValueError): return {}
     r = p.get('rates_per_mtok') if isinstance(p, dict) else None
     return r if isinstance(r, dict) else {}
@@ -257,14 +277,10 @@ def chains_from_log(root):
     def find(x):
         while parent.get(x, x) != x: x = parent[x]
         return x
-    try:
-        for line in log_lines(root):
-            try: e = json.loads(line)
-            except ValueError: continue
-            if isinstance(e, dict) and e.get('event') == 'load_ok' and e.get('sid') and e.get('prev'):
-                a, b = find(e['sid']), find(e['prev'])
-                if a != b: parent[a] = b
-    except OSError: pass
+    for e in read_events(root):
+        if e.get('event') == 'load_ok' and e.get('sid') and e.get('prev'):
+            a, b = find(e['sid']), find(e['prev'])
+            if a != b: parent[a] = b
     return find
 
 
@@ -276,14 +292,14 @@ def session_costs(root, rates, days=7, today=None):
     with no price. Tokens = input + cache write + cache read + output of every API message, priced or not.
     Every API message (main chain and subagents, input, 5m/1h cache writes, cache reads, output) is priced and put on
     the local day of its OWN timestamp. A chain = a terminal session plus the sessions /clear continued it into, so
-    clearing more often does not by itself lower the per-chain figure (review 11-27 #12). Each real transcript is read
-    once: project dirs can be symlinks to each other (review 11-27 #4). Sessions not started in the terminal are left out."""
+    clearing more often does not by itself lower the per-chain figure. Each real transcript is read
+    once: project dirs can be symlinks to each other. Sessions not started in the terminal are left out."""
     today = today or datetime.date.today()
     first = today - datetime.timedelta(days=days - 1)
     spend, active, calls, unpriced, toks = {}, {}, {}, set(), {}
     cutoff = datetime.datetime.combine(first, datetime.time()).timestamp() - 86400
     chain, done = chains_from_log(root), set()
-    seen = set()   # API message ids across ALL files: a resumed or forked session copies earlier messages (review 11-27b)
+    seen = set()   # API message ids across ALL files: a resumed or forked session copies earlier messages
     for tp in sorted(glob.glob(os.path.join(root, 'projects', '*', '*.jsonl'))):
         real = os.path.realpath(tp)
         if real in done: continue
@@ -331,20 +347,17 @@ def chart(series, cur):
 
 
 def events_rows(root):
-    out = []
-    try:
-        for line in log_lines(root):
-            try: e = json.loads(line)
-            except ValueError: continue
-            if not isinstance(e, dict): continue
-            rest = '; '.join(f'{k}={v if not isinstance(v, (list, dict)) else json.dumps(v)}' for k, v in e.items() if k not in ('ts', 'event', 'pid', 'sid', 'prev_tp'))
-            out.append('<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td class=w>{}</td></tr>'.format(
-                html.escape(str(e.get('ts', ''))), html.escape(str(e.get('event', ''))), e.get('pid') or e.get('target') or '',
-                html.escape(str(e.get('sid') or '')[:8]), html.escape(rest)))
-    except OSError: pass
-    last = ''
-    try: last = json.loads(list(log_lines(root))[-1]).get('ts', '')
-    except (OSError, ValueError, IndexError, AttributeError): pass
+    """(table rows, count, time of the last event) for the raw event list, as logged."""
+    out, last = [], ''
+    for line in log_lines(root):
+        try: e = json.loads(line)
+        except ValueError: continue
+        if not isinstance(e, dict): continue
+        last = e.get('ts', '') or last
+        rest = '; '.join(f'{k}={v if not isinstance(v, (list, dict)) else json.dumps(v)}' for k, v in e.items() if k not in ('ts', 'event', 'pid', 'sid', 'prev_tp'))
+        out.append('<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td class=w>{}</td></tr>'.format(
+            html.escape(str(e.get('ts', ''))), html.escape(str(e.get('event', ''))), html.escape(str(e.get('pid') or e.get('target') or '')),
+            html.escape(str(e.get('sid') or '')[:8]), html.escape(rest)))
     return ''.join(reversed(out)), len(out), last
 
 
@@ -365,17 +378,14 @@ def auto_outcomes(root, days=7):
     """Automatic /clear and continue over the last `days`: [(label, count, kind)], kind ok|stood."""
     cut = (datetime.datetime.now() - datetime.timedelta(days=days)).strftime('%Y-%m-%d %H:%M:%S')
     c = {}
-    for line in log_lines(root):
-        try: e = json.loads(line)
-        except ValueError: continue
-        if not isinstance(e, dict) or str(e.get('ts', '')) < cut: continue
+    for e in read_events(root):
+        if str(e.get('ts', '')) < cut: continue
         ev, why = e.get('event'), str(e.get('why') or '')
         what = {'auto_clear_typed': '/clear typed', 'auto_continue_typed': 'continue typed'}.get(ev)
         if what: c[(what, 'ok')] = c.get((what, 'ok'), 0) + 1; continue
         if ev not in ('auto_clear_gave_up', 'auto_continue_gave_up'): continue
-        short = ('you were typing / mouse used' if 'keyboard' in why or 'keys typed' in why or 'owner' in why
-                 else 'new turn started' if 'turn' in why else 'background work unclear' if 'background' in why
-                 else 'timed out' if 'timed out' in why else why.split(' (')[0][:40] or 'other')
+        short = ('new turn started' if 'turn' in why else 'timed out' if 'timed out' in why
+                 else why.split(' (')[0][:40] or 'other')
         k = (('/clear' if ev == 'auto_clear_gave_up' else 'continue') + ' stood down: ' + short, 'stood')
         c[k] = c.get(k, 0) + 1
     return sorted(((l, v, kd) for (l, kd), v in c.items()), key=lambda x: (x[2] != 'ok', -x[1]))
@@ -447,58 +457,62 @@ def hbars(items, cls_of=lambda x: 'bs'):
     return f'<svg viewBox="0 0 {W} {H}" role=img>{"".join(out)}</svg>'
 
 
-def render(rows, rates, cur_or_err, series=None, unpriced_s=(), events=('', 0), full=None, now=None, outcomes=None):
+def summarize(rows, rates, cur_or_err, series=(), full=None):
+    """Prices and totals for the page, no HTML. The input rows are not changed: the returned 'rows' are copies with
+    'cost' (gross USD not spent) and 'over' (USD the clear itself cost) added; None where a price is missing."""
     priced = cur_or_err not in ('missing', 'no cache_read_per_mtok')
-    cur = cur_or_err if priced else ''
-    full = full or {}
-    now = now or datetime.datetime.now()
-    for r in rows:
-        r['cost'] = price(r, rates) if priced else None
-        r['over'] = overhead(r, full) if priced else None
+    cur, full, series = (cur_or_err if priced else ''), full or {}, list(series or [])
+    rows = [dict(r, cost=price(r, rates) if priced else None, over=overhead(r, full) if priced else None) for r in rows]
     measured = [r for r in rows if r['saved'] is not None]
-    total = sum(r['saved'] for r in measured)
-    costs = [r['cost'] for r in measured]
-    unpriced = sorted({m for r in measured for m, s in r['by_model'].items() if s and m not in rates})
+    costs, overs = [r['cost'] for r in measured], [r['over'] for r in measured]
+    unpriced = sorted({m for r in measured for m, v in r['by_model'].items() if v and m not in rates})
+    gross_ok, over_ok = bool(costs) and None not in costs, bool(overs) and None not in overs
     if not priced: cost_txt = f'no price file ({cur_or_err})'
     elif not [c for c in costs if c is not None]: cost_txt = ''
-    elif None in costs: cost_txt = f'{sum(c for c in costs if c is not None):,.2f} {cur} (partial: no price for {", ".join(unpriced)})'
+    elif not gross_ok: cost_txt = f'{sum(c for c in costs if c is not None):,.2f} {cur} (partial: no price for {", ".join(unpriced)})'
     else: cost_txt = f'{sum(costs):,.2f} {cur}'
-    overs = [r['over'] for r in measured]
-    gross_ok = costs and None not in costs
-    over_ok = overs and None not in overs
-    net_txt = (f'{sum(costs) - sum(overs):,.2f} {cur}' if gross_ok and over_ok else
+    net = sum(costs) - sum(overs) if gross_ok and over_ok else None
+    net_txt = (f'{net:,.2f} {cur}' if net is not None else
                'not computed: ' + ('no gross price' if not gross_ok else 'no cache-write/output rates for a model'))
-    over_txt = f'{sum(overs):,.2f} {cur}' if over_ok else 'unknown'
 
-    # --- token view, last 7 days (subscription lens) ---
-    series = series or []
+    # token view, last 7 days (the subscription lens)
     day_of = lambda r: datetime.date.fromisoformat(r['ts'][:10]) if r.get('ts', '')[:10].count('-') == 2 else None
     saved_by_day = {}
     for r in measured:
         d = day_of(r)
         if d: saved_by_day[d] = saved_by_day.get(d, 0) + r['saved']
     last7 = series[-7:]
-    d7 = {d for d, *_ in last7}
+    d7 = {x[0] for x in last7}
     used7 = sum(x[4] for x in last7 if len(x) > 4)
     saved7 = sum(v for d, v in saved_by_day.items() if d in d7)
     active_days = sum(1 for x in last7 if len(x) > 4 and x[4]) or 1
-    share = saved7 / (used7 + saved7) if used7 + saved7 else None
-    headroom = saved7 / (used7 / active_days) if used7 else None
     spend7 = sum(x[1] for x in last7)
     saved_usd7 = sum(r['cost'] for r in measured if day_of(r) in d7 and r['cost'] is not None)
-    wshare = saved_usd7 / (spend7 + saved_usd7) if priced and spend7 + saved_usd7 else None
     m7 = [r for r in measured if day_of(r) in d7]
-    auto7 = sum(1 for r in rows if day_of(r) in d7 and delivery_group(r) == 'Automatic')
-    clears7 = sum(1 for r in rows if day_of(r) in d7)
-    avg_b = sum(r['before'] for r in m7) / len(m7) if m7 else None
-    avg_a = sum(r['after'] for r in m7) / len(m7) if m7 else None
-    kpis = [('Tokens not re-sent, 7 days', tk(saved7), f'{tk(total)} since the first clear'),
+    return dict(rows=rows, priced=priced, cur=cur, unpriced=unpriced, total=sum(r['saved'] for r in measured),
+                cost_txt=cost_txt, over_txt=f'{sum(overs):,.2f} {cur}' if over_ok else 'unknown', net=net, net_txt=net_txt,
+                saved_by_day=saved_by_day, saved7=saved7, used7=used7, active_days=active_days,
+                share=saved7 / (used7 + saved7) if used7 + saved7 else None,
+                headroom=saved7 / (used7 / active_days) if used7 else None,
+                wshare=saved_usd7 / (spend7 + saved_usd7) if priced and spend7 + saved_usd7 else None,
+                clears7=sum(1 for r in rows if day_of(r) in d7),
+                auto7=sum(1 for r in rows if day_of(r) in d7 and delivery_group(r) == 'Automatic'),
+                avg_before=sum(r['before'] for r in m7) / len(m7) if m7 else None,
+                avg_after=sum(r['after'] for r in m7) / len(m7) if m7 else None, series=series)
+
+
+def render(s, unpriced_s=(), events=('', 0, ''), now=None, outcomes=None, refresh='Rerun the command to refresh.'):
+    """The HTML page for a summarize() result."""
+    now, rows, series, cur = now or datetime.datetime.now(), s['rows'], s['series'], s['cur']
+    share, wshare, headroom = s['share'], s['wshare'], s['headroom']
+    kpis = [('Tokens not re-sent, 7 days', tk(s['saved7']), f"{tk(s['total'])} since the first clear"),
             ('Plan usage avoided, 7 days', f'{share:.0%}' if share is not None else '–',
              f'cost-weighted {wshare:.0%}' if wshare is not None else 'token share of your usage'),
             ('Extra headroom', f'{headroom:.1f} days' if headroom is not None else '–', 'of your average working day, this week'),
-            ('Tokens you used, 7 days', tk(used7), f'over {active_days} active day' + ('s' if active_days != 1 else '')),
-            ('Clears, 7 days', n(clears7), f'{auto7} delivered automatically'),
-            ('Context per clear', f'{tk(int(avg_b))} → {tk(int(avg_a))}' if avg_b is not None else '–', 'average before → after')]
+            ('Tokens you used, 7 days', tk(s['used7']), f"over {s['active_days']} active day" + ('s' if s['active_days'] != 1 else '')),
+            ('Clears, 7 days', n(s['clears7']), f"{s['auto7']} delivered automatically"),
+            ('Context per clear', f"{tk(int(s['avg_before']))} → {tk(int(s['avg_after']))}" if s['avg_before'] is not None else '–',
+             'average before → after')]
     tiles = ''.join(f'<div class=t><span>{k}</span><b>{v}</b><i>{html.escape(sub)}</i></div>' for k, v, sub in kpis)
 
     groups = {}
@@ -514,15 +528,16 @@ def render(rows, rates, cur_or_err, series=None, unpriced_s=(), events=('', 0), 
             html.escape(r['ts']), r['pid'] or '', html.escape(r['sid'][:8]), tk(r['before']), tk(r['after']), n(r['chars']),
             r['turns'], tk(r['saved']), html.escape(r['how'] + ('; ' + r['note'] if r['note'] else '')))
         for r in reversed(rows))
-    money = [('Gross saved (est.)', html.escape(cost_txt) or 'no price for ' + html.escape(', '.join(unpriced) or 'any model')),
-             ('Clear overhead', html.escape(over_txt)), ('Net saved (est.)', html.escape(net_txt))]
+    money = [('Gross saved (est.)', html.escape(s['cost_txt']) or 'no price for ' + html.escape(', '.join(s['unpriced']) or 'any model')),
+             ('Clear overhead', html.escape(s['over_txt'])), ('Net saved (est.)', html.escape(s['net_txt']))]
     mtiles = ''.join(f'<div class=t><span>{k}</span><b>{v}</b></div>' for k, v in money)
     tot, ncalls = sum(x[1] for x in series), sum(x[3] for x in series)
     cnote = (f'{tot:,.2f} {cur or "USD"} at API list prices in this window over {ncalls:,} priced API calls.' if ncalls else 'No priced API calls in this window.') \
         + (f' Not priced: {", ".join(unpriced_s)}.' if unpriced_s else '')
     last_ev = events[2] if len(events) > 2 else ''
-    gen = f'Generated {now:%Y-%m-%d %H:%M}; last log event {last_ev or "none"}. Click the taskbar icon to refresh.'
-    return (TEMPLATE.replace('%GEN%', html.escape(gen)).replace('%TILES%', tiles).replace('%DAILY%', bars_daily(series, saved_by_day) if series else '')
+    gen = f'Generated {now:%Y-%m-%d %H:%M}; last log event {last_ev or "none"}. {refresh}'
+    return (TEMPLATE.replace('%GEN%', html.escape(gen)).replace('%TILES%', tiles)
+            .replace('%DAILY%', bars_daily(series, s['saved_by_day']) if series else '')
             .replace('%CLEARS%', bars_clears(rows)).replace('%MIX%', mix_svg).replace('%OUT%', out_svg)
             .replace('%ROWS%', body).replace('%MTILES%', mtiles)
             .replace('%CHART%', chart(series[-7:], cur or 'USD') if series else '').replace('%CNOTE%', html.escape(cnote))
@@ -595,27 +610,28 @@ pv.onclick=()=>{if(page>0){page--;draw();}};nx.onclick=()=>{page++;draw();};draw
 </script></div></body></html>"""
 
 
-def build(root):
-    rates, cur = load_prices(os.path.join(root, 'hooks', 'tagteam-prices.json'))
-    full = load_rates(os.path.join(root, 'hooks', 'tagteam-prices.json'))
+def build(root, prices=PRICES, refresh='Rerun the command to refresh.'):
+    rates, cur = load_prices(prices)
+    full = load_rates(prices)
     series, unpriced = session_costs(root, full, days=14)
-    return render(collect(root), rates, cur, series, unpriced, events_rows(root), full, outcomes=auto_outcomes(root))
+    s = summarize(collect(root), rates, cur, series, full)
+    return render(s, unpriced, events_rows(root), outcomes=auto_outcomes(root), refresh=refresh)
 
 
-def serve(root, port):
+def serve(root, port, prices=PRICES):
     """Local monitor: 127.0.0.1 only (the page lists sessions and paths), page rebuilt from the logs on every load."""
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-    class H(BaseHTTPRequestHandler):
+    class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             if self.path.split('?')[0] not in ('/', '/index.html'): self.send_error(404); return
-            try: body = build(root).replace('Click the taskbar icon to refresh.', 'Reload the page to refresh.').encode()
+            try: body = build(root, prices, refresh='Reload the page to refresh.').encode()
             except Exception as e: self.send_error(500, repr(e)); return
             self.send_response(200); self.send_header('Content-Type', 'text/html; charset=utf-8')
             self.send_header('Cache-Control', 'no-store'); self.send_header('Content-Length', str(len(body))); self.end_headers()
             self.wfile.write(body)
         def log_message(self, *a): pass
     print(f'TaGTeam monitor on http://127.0.0.1:{port}/  (Ctrl+C to stop)', flush=True)
-    try: ThreadingHTTPServer(('127.0.0.1', port), H).serve_forever()
+    try: ThreadingHTTPServer(('127.0.0.1', port), Handler).serve_forever()
     except KeyboardInterrupt: pass
     return 0
 
@@ -624,11 +640,12 @@ def main():
     a = argparse.ArgumentParser()
     a.add_argument('--root', default=os.path.expanduser('~/.claude'))
     a.add_argument('--out')
+    a.add_argument('--prices', default=PRICES, help='price table (default: tagteam-prices.json next to this script)')
     a.add_argument('--serve', nargs='?', const=8765, type=int, metavar='PORT')
     o = a.parse_args()
-    if o.serve: return serve(o.root, o.serve)
+    if o.serve: return serve(o.root, o.serve, o.prices)
     out = o.out or os.path.join(o.root, 'hooks', 'state', 'tagteam-savings.html')
-    page = build(o.root)
+    page = build(o.root, o.prices)
     fd, tmp = tempfile.mkstemp(prefix='.tagteam-savings-', dir=os.path.dirname(os.path.abspath(out)))   # unique per run, 0600
     with os.fdopen(fd, 'w') as f: f.write(page)
     os.replace(tmp, out)

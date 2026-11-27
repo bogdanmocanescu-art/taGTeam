@@ -1,20 +1,15 @@
 #!/usr/bin/env python3
 """UserPromptSubmit: record which session this terminal runs and, on the first prompt after /clear, deliver the
-handover parked for this terminal + session. This is the only delivery path (review 11-27b).
+handover parked for this terminal + session. This is the only delivery path.
 - If the /clear loader died or timed out, its clear marker tells this hook to build the handover now.
 - The handover is marked delivered only after the hook's output is written: a hook killed before that leaves it
   pending, so the next prompt delivers it (a repeat is better than a loss).
 - A delayed hook from a session this terminal already left delivers nothing and changes nothing."""
 import json, os, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from claude_pid import (claude_pid, terminal_lock, record_session, load_state, pending_path, clear_marker,
+from claude_pid import (read, claude_pid, terminal_lock, record_session, load_state, pending_path, clear_marker,
                         proc_start, handover_preamble, log)
-
-def park(pid, sid):
-    import importlib.util
-    sp = importlib.util.spec_from_file_location('hl', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'handover-load.py'))
-    m = importlib.util.module_from_spec(sp); sp.loader.exec_module(m)
-    return m.park(pid, sid)
+from handover import park
 
 try:
     d = json.load(sys.stdin)
@@ -30,7 +25,7 @@ try:
         if not os.path.isfile(p) and os.path.exists(clear_marker(pid, sid)):
             if park(pid, sid)[0]: log('inject_rebuilt', sid=sid)
         if not os.path.isfile(p): sys.exit(0)
-        text = open(p, errors='replace').read()
+        text = read(p)
         first = next((l.strip('# ').strip() for l in text.splitlines() if l.strip()), 'handover')
         sys.stdout.write(json.dumps({"systemMessage": f"Handover loaded: {first[:120]} ({len(text)} chars).",
                                      "hookSpecificOutput": {"hookEventName": "UserPromptSubmit",

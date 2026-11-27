@@ -1,224 +1,318 @@
 #!/usr/bin/env python3
 """Tests for tagteam-savings.py on a fake ~/.claude tree. Run: python3 tests/test_tagteam_savings.py"""
-import importlib.util, json, os, re, subprocess, sys, tempfile
-HERE = os.path.dirname(os.path.abspath(__file__)); SCRIPT = os.path.join(HERE, '..', 'hooks', 'tagteam-savings.py')
+import datetime, importlib.util, json, os, subprocess, sys, tempfile, unittest
+
+_HOME = tempfile.TemporaryDirectory()                     # never touch the real ~/.claude
+os.environ['HOME'] = _HOME.name
+HOOKS = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'hooks')
+SCRIPT = os.path.join(HOOKS, 'tagteam-savings.py')
 sp = importlib.util.spec_from_file_location('ts', SCRIPT); ts = importlib.util.module_from_spec(sp); sp.loader.exec_module(ts)
-results = []
-def check(name, cond): results.append(cond); print(('PASS ' if cond else 'FAIL ') + name)
+
+TODAY = datetime.date.today()
+iso = lambda d: f'{d.isoformat()}T12:00:00Z'
+DAY = datetime.timedelta(days=1)
+# full price table: 'm' flat, 'h' with an over-threshold tier
+R = {"m": {"input": 4, "cache_write_5m": 5, "cache_write_1h": 8, "cache_read": 0.2, "output": 20},
+     "h": {"input": .1, "cache_write_5m": .125, "cache_write_1h": .2, "cache_read": .01, "output": .5, "over_tokens": 100000,
+           "over": {"input": .5, "cache_write_5m": .625, "cache_write_1h": 1, "cache_read": .05, "output": 2.5}}}
+FULL_M1 = {"m1": {"input": 1, "cache_write_5m": 1.25, "cache_write_1h": 2, "cache_read": 0.1, "output": 5}}
+CR_M1 = {"currency": "USD", "cache_read_per_mtok": {"m1": 0.1}}
+
 
 def turn(mid, ctx, model='m1', side=False):
     return {"type": "assistant", "entrypoint": "cli", "isSidechain": side, "message": {"id": mid, "model": model,
             "usage": {"input_tokens": 2, "cache_creation_input_tokens": 0, "cache_read_input_tokens": ctx - 2}}}
 
-def tree(log, transcripts, prices=None, states=None):
-    root = tempfile.mkdtemp(); os.makedirs(f'{root}/hooks/state'); os.makedirs(f'{root}/projects/p')
-    open(f'{root}/hooks/state/handover.log', 'w').write(''.join(json.dumps(e) + '\n' for e in log))
-    for sid, lines in transcripts.items():
-        open(f'{root}/projects/p/{sid}.jsonl', 'w').write(''.join((l if isinstance(l, str) else json.dumps(l)) + '\n' for l in lines))
-    if prices is not None: open(f'{root}/hooks/tagteam-prices.json', 'w').write(json.dumps(prices))
-    for pid, st in (states or {}).items(): open(f'{root}/hooks/state/session-pid-{pid}.json', 'w').write(json.dumps(st))
-    return root
 
-# 1 basic: prev in log, duplicate message ids, sidechain and zero-usage turns ignored
-r = tree([{"event": "load_ok", "pid": 1, "sid": "new", "prev": "old", "chars": 500, "ts": "t1"}, {"event": "rewake_ok", "sid": "new"}],
-         {"old": [turn('a', 50000), turn('b', 100000), turn('b', 100000), turn('s', 900000, side=True)],
-          "new": [turn('c', 30000), turn('c', 30000), turn('z', 0), "not json", turn('d', 40000)]})
-rows = ts.collect(r)
-check('1 before = last main-chain turn, sidechain ignored', rows[0]['before'] == 100000)
-check('1 after = first turn, duplicates counted once', rows[0]['after'] == 30000 and rows[0]['turns'] == 2)
-check('1 not re-sent = (100k-30k)+(100k-40k)', rows[0]['saved'] == 130000)
-check('1 wake emitted but never confirmed is not called delivered', rows[0]['how'] == 'wake sent, delivery unconfirmed')
+def rebuilt(mid, tokens, model='m1', **usage):
+    """A first turn after a clear that wrote its whole prefix into the cache."""
+    t = turn(mid, tokens, model)
+    t['message']['usage'] = {"input_tokens": 0, "cache_creation_input_tokens": tokens, "cache_read_input_tokens": 0, **usage}
+    return t
 
-# 2 no price file -> honest empty, no number invented
-html = ts.render(rows, *ts.load_prices(f'{r}/hooks/tagteam-prices.json'))
-check('2 missing price file shown, no cost figure', 'no price file (missing)' in html and not re.search(r'class=r>\d[\d,]*\.\d\d<', html))
 
-# 3 price present -> cost; null price for a model -> blank
-r3 = tree([{"event": "load_ok", "pid": 1, "sid": "new", "prev": "old"}], {"old": [turn('a', 1_000_000)], "new": [turn('b', 0 + 2)]},
-          prices={"currency": "USD", "cache_read_per_mtok": {"m1": 0.5}})
-rows3 = ts.collect(r3); html3 = ts.render(rows3, *ts.load_prices(f'{r3}/hooks/tagteam-prices.json'))
-check('3 cost = saved x rate', abs(rows3[0]['cost'] - 0.499999) < 1e-3 and '0.50 USD' in html3)
-r3b = tree([{"event": "load_ok", "pid": 1, "sid": "new", "prev": "old"}], {"old": [turn('a', 1_000_000)], "new": [turn('b', 2)]},
-           prices={"currency": "USD", "cache_read_per_mtok": {"m1": None}})
-rows3b = ts.collect(r3b); ts.render(rows3b, *ts.load_prices(f'{r3b}/hooks/tagteam-prices.json'))
-html3b = ts.render(rows3b, *ts.load_prices(f'{r3b}/hooks/tagteam-prices.json'))
-check('3 null price -> cost blank, tile says no price, no 0.00', rows3b[0]['cost'] is None and 'no price for m1' in html3b and '0.00' not in html3b)
+def msg(mid, ts_, ep='cli', out=1_000_000):
+    return json.dumps({"type": "assistant", "entrypoint": ep, "timestamp": ts_,
+                       "message": {"id": mid, "model": "m", "usage": {"output_tokens": out}}}) + "\n"
 
-# 4 prev found from 'Previous transcript:' in the new transcript (old log lines)
-r4 = tree([{"event": "load_ok", "pid": 1, "sid": "new"}], {"old": [turn('a', 9000)], "new": []})
-open(f'{r4}/projects/p/new.jsonl', 'w').write(json.dumps({"type": "user", "x": f"Previous transcript: {r4}/projects/p/old.jsonl\\n\\n## Last"}) + '\n' + json.dumps(turn('b', 4000)) + '\n')
-check('4 prev from transcript text', ts.collect(r4)[0]['saved'] == 5000)
 
-# 5 prev from the terminal state file
-r5 = tree([{"event": "load_ok", "pid": 7, "sid": "new"}], {"old": [turn('a', 9000)], "new": [turn('b', 1000)]},
-          states={7: {"sid": "new", "prev": {"sid": "old", "tp": None}}})
-st = json.load(open(f'{r5}/hooks/state/session-pid-7.json')); st['prev']['tp'] = f'{r5}/projects/p/old.jsonl'
-open(f'{r5}/hooks/state/session-pid-7.json', 'w').write(json.dumps(st))
-check('5 prev from state file', ts.collect(r5)[0]['saved'] == 8000)
+def write(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, 'w') as f: f.write(text)
 
-# 6 unknown prev -> row kept, not measured, note shown; context growing past 'before' never goes negative
-r6 = tree([{"event": "load_ok", "pid": 1, "sid": "new"}, {"event": "load_ok", "pid": 2, "sid": "n2", "prev": "o2"}],
-          {"new": [turn('a', 1000)], "o2": [turn('x', 1000)], "n2": [turn('y', 5000)]})
-rows6 = ts.collect(r6)
-check('6 unknown prev: not measured, noted', rows6[0]['saved'] is None and 'previous transcript not found' in rows6[0]['note'])
-check('6 no negative savings', rows6[1]['saved'] == 0)
 
-# 7 end to end: script writes the page, read-only on inputs
-before = {p: os.path.getmtime(p) for p in [f'{r}/hooks/state/handover.log', f'{r}/projects/p/old.jsonl']}
-out = subprocess.run([sys.executable, SCRIPT, '--root', r], capture_output=True, text=True)
-page = open(f'{r}/hooks/state/tagteam-savings.html').read()
-check('7 page written with totals', out.returncode == 0 and '130k' in page and 'Page' in page)
-check('7 inputs untouched', all(os.path.getmtime(p) == t for p, t in before.items()))
+class SavingsTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(); self.addCleanup(tmp.cleanup); self.tmp = tmp.name
 
-# 8 prompt-length tier (Haiku 5.5 style): before over the threshold uses rate_over
-tier = {"currency": "USD", "cache_read_per_mtok": {"m1": {"rate": 0.01, "over_tokens": 100000, "rate_over": 0.05}}}
-r8 = tree([{"event": "load_ok", "pid": 1, "sid": "new", "prev": "old"}], {"old": [turn('a', 1_000_002)], "new": [turn('b', 2)]}, prices=tier)
-rows8 = ts.collect(r8); ts.render(rows8, *ts.load_prices(f'{r8}/hooks/tagteam-prices.json'))
-check('8 over threshold -> rate_over', abs(rows8[0]['cost'] - 0.05) < 1e-6)
-r8b = tree([{"event": "load_ok", "pid": 1, "sid": "new", "prev": "old"}], {"old": [turn('a', 50_002)], "new": [turn('b', 2)]}, prices=tier)
-rows8b = ts.collect(r8b); ts.render(rows8b, *ts.load_prices(f'{r8b}/hooks/tagteam-prices.json'))
-check('8 under threshold -> rate', abs(rows8b[0]['cost'] - 0.0005) < 1e-9)
+    def tree(self, log, transcripts=None, prices=None, states=None):
+        """A fake ~/.claude: handover.log, transcripts in projects/p, optional price table at <root>/prices.json."""
+        root = tempfile.mkdtemp(dir=self.tmp)
+        os.makedirs(f'{root}/projects/p')
+        write(f'{root}/hooks/state/handover.log', ''.join(json.dumps(e) + '\n' for e in log))
+        for sid, lines in (transcripts or {}).items():
+            write(f'{root}/projects/p/{sid}.jsonl', ''.join((l if isinstance(l, str) else json.dumps(l)) + '\n' for l in lines))
+        if prices is not None: write(f'{root}/prices.json', json.dumps(prices))
+        for pid, st in (states or {}).items(): write(f'{root}/hooks/state/session-pid-{pid}.json', json.dumps(st))
+        return root
 
-# 9 full-rate message cost: 5m/1h writes, reads, output; Haiku-style over tier; fast speed unpriced
-R = {"m": {"input": 4, "cache_write_5m": 5, "cache_write_1h": 8, "cache_read": 0.2, "output": 20},
-     "h": {"input": .1, "cache_write_5m": .125, "cache_write_1h": .2, "cache_read": .01, "output": .5, "over_tokens": 100000,
-           "over": {"input": .5, "cache_write_5m": .625, "cache_write_1h": 1, "cache_read": .05, "output": 2.5}}}
-u = {"input_tokens": 2, "cache_creation_input_tokens": 13375, "cache_read_input_tokens": 29199, "output_tokens": 237,
-     "cache_creation": {"ephemeral_1h_input_tokens": 13375, "ephemeral_5m_input_tokens": 0}}
-check('9 message cost 1h write', abs(ts.message_cost(u, "m", R) - 0.1175878) < 1e-9)
-check('9 no breakdown -> 5m write', abs(ts.message_cost({"cache_creation_input_tokens": 1_000_000}, "m", R) - 5) < 1e-9)
-check('9 over tier', abs(ts.message_cost({"cache_read_input_tokens": 200_000}, "h", R) - 0.01) < 1e-9)
-check('9 fast / unknown model -> None', ts.message_cost(dict(u, speed="fast"), "m", R) is None and ts.message_cost(u, "x", R) is None)
+    def summary(self, root, full=None):
+        return ts.summarize(ts.collect(root), *ts.load_prices(f'{root}/prices.json'), full=full)
 
-# 10 sessions per day: subagent turns join their session, duplicate message ids counted once, old sessions left out
-import datetime as _dt
-r10 = tempfile.mkdtemp(); p = f'{r10}/projects/p'; os.makedirs(f'{p}/s1/subagents')
-msg = lambda mid, ts_, ep='cli': json.dumps({"type": "assistant", "entrypoint": ep, "timestamp": ts_, "message": {"id": mid, "model": "m", "usage": {"output_tokens": 1_000_000}}}) + "\n"
-today = _dt.date.today(); iso = lambda d: f'{d.isoformat()}T12:00:00Z'
-open(f'{p}/s1.jsonl', 'w').write(msg('a', iso(today)) + msg('a', iso(today)))
-open(f'{p}/s1/subagents/x.jsonl', 'w').write(msg('b', iso(today)))
-open(f'{p}/s2.jsonl', 'w').write(msg('c', iso(today - _dt.timedelta(days=1))))
-open(f'{p}/s3.jsonl', 'w').write(msg('d', iso(today - _dt.timedelta(days=30))))
-open(f'{p}/s4.jsonl', 'w').write(msg('e', iso(today), ep='sdk-cli'))                       # automated run
-open(f'{p}/s5.jsonl', 'w').write(json.dumps({"type": "assistant", "timestamp": iso(today), "message": {"id": "f", "model": "m", "usage": {"output_tokens": 1}}}) + "\n")  # no entrypoint
-series, unp = ts.session_costs(r10, R, days=7, today=today)
-check('10 seven days, oldest first', len(series) == 7 and series[-1][0] == today)
-check('10 today: main + subagent, dup id once, sdk/unmarked left out', abs(series[-1][1] - 40.0) < 1e-9 and series[-1][2] == 1 and series[-1][3] == 2)
-check('10 yesterday one chain, 30-day-old one left out', abs(series[-2][1] - 20.0) < 1e-9 and sum(x[2] for x in series) == 2)
+    # ---- measuring clears ----
+    def test_basic_measurement(self):
+        r = self.tree([{"event": "load_ok", "pid": 1, "sid": "new", "prev": "old", "chars": 500, "ts": "t1"},
+                       {"event": "auto_continue_typed", "sid": "new"}, {"event": "inject_ok", "sid": "new"}],
+                      {"old": [turn('a', 50000), turn('b', 100000), turn('b', 100000), turn('s', 900000, side=True)],
+                       "new": [turn('c', 30000), turn('c', 30000), turn('z', 0), "not json", turn('d', 40000)]})
+        row = ts.collect(r)[0]
+        self.assertEqual(row['before'], 100000, 'last main-chain turn, sidechain ignored')
+        self.assertEqual((row['after'], row['turns']), (30000, 2), 'first turn, duplicates counted once')
+        self.assertEqual(row['saved'], 130000, '(100k-30k) + (100k-40k)')
+        self.assertEqual(row['how'], 'auto (continue typed)')
 
-# review 11-27 #4: a symlinked project dir is read once
-os.symlink(p, f'{r10}/projects/alias')
-series_l, _ = ts.session_costs(r10, R, days=7, today=today)
-check('11-27#4 symlinked project dir counted once', [x[1:] for x in series_l] == [x[1:] for x in series])
+    def test_delivery_labels(self):
+        r = self.tree([{"event": "load_ok", "pid": 1, "sid": "a"}, {"event": "inject_ok", "sid": "a"},
+                       {"event": "load_ok", "pid": 1, "sid": "b"}, {"event": "inject_rebuilt", "sid": "b"}, {"event": "inject_ok", "sid": "b"},
+                       {"event": "load_ok", "pid": 1, "sid": "c"}, {"event": "auto_continue_typed", "sid": "c"}])
+        self.assertEqual([x['how'] for x in ts.collect(r)], ['first prompt', 'first prompt (rebuilt there)', 'not delivered'],
+                         'typed without a confirmed delivery is not delivered')
 
-# review 11-27 #12: spend lands on each request's own day; clear-linked sessions are one chain
-r12 = tempfile.mkdtemp(); p12 = f'{r12}/projects/p'; os.makedirs(p12); os.makedirs(f'{r12}/hooks/state')
-open(f'{p12}/c1.jsonl', 'w').write(msg('g', iso(today - _dt.timedelta(days=1))) + msg('h', iso(today)))
-open(f'{p12}/c2.jsonl', 'w').write(msg('i', iso(today)))
-open(f'{r12}/hooks/state/handover.log', 'w').write(json.dumps({"event": "load_ok", "pid": 1, "sid": "c2", "prev": "c1"}) + '\n')
-s12, _ = ts.session_costs(r12, R, days=7, today=today)
-check('11-27#12 multi-day session split by request day', abs(s12[-2][1] - 20) < 1e-9 and abs(s12[-1][1] - 40) < 1e-9)
-check('11-27#12 clear-linked sessions = one chain', s12[-1][2] == 1)
+    def test_prev_from_transcript_text(self):
+        r = self.tree([{"event": "load_ok", "pid": 1, "sid": "new"}], {"old": [turn('a', 9000)]})
+        write(f'{r}/projects/p/new.jsonl', json.dumps({"type": "user", "x": f"Previous transcript: {r}/projects/p/old.jsonl\\n\\n## Last"})
+              + '\n' + json.dumps(turn('b', 4000)) + '\n')
+        self.assertEqual(ts.collect(r)[0]['saved'], 5000)
 
-# review 11-27 #14: a later record of the same message id carries the final usage
-r14 = tempfile.mkdtemp(); p14 = f'{r14}/projects/p'; os.makedirs(p14)
-m14 = lambda out: json.dumps({"type": "assistant", "entrypoint": "cli", "timestamp": iso(today), "message": {"id": "q", "model": "m", "usage": {"output_tokens": out}}}) + "\n"
-open(f'{p14}/s.jsonl', 'w').write(m14(10) + m14(1_000_000))
-s14, _ = ts.session_costs(r14, R, days=7, today=today)
-check('11-27#14 revised usage: last record wins', abs(s14[-1][1] - 20.0) < 1e-9)
+    def test_prev_from_state_file(self):
+        r = self.tree([{"event": "load_ok", "pid": 7, "sid": "new"}], {"old": [turn('a', 9000)], "new": [turn('b', 1000)]})
+        write(f'{r}/hooks/state/session-pid-7.json', json.dumps({"sid": "new", "prev": {"sid": "old", "tp": f'{r}/projects/p/old.jsonl'}}))
+        self.assertEqual(ts.collect(r)[0]['saved'], 8000)
 
-# review 11-27 #11: crossing a tier prices both full requests (Codex example: 110k over vs 90k under)
-t11 = {"currency": "USD", "cache_read_per_mtok": {"m1": {"rate": 0.01, "over_tokens": 100000, "rate_over": 0.05}}}
-r11 = tree([{"event": "load_ok", "pid": 1, "sid": "new", "prev": "old"}], {"old": [turn('a', 110_000)], "new": [turn('b', 90_000)]}, prices=t11)
-rows11 = ts.collect(r11); ts.render(rows11, *ts.load_prices(f'{r11}/hooks/tagteam-prices.json'))
-check('11-27#11 tier crossing = 0.0055 - 0.0009', abs(rows11[0]['cost'] - 0.0046) < 1e-9)
-fast = dict(turn('b', 90_000)); fast['message'] = dict(fast['message'], usage=dict(fast['message']['usage'], speed='fast'))
-r11f = tree([{"event": "load_ok", "pid": 1, "sid": "new", "prev": "old"}], {"old": [turn('a', 110_000)], "new": [fast]}, prices=t11)
-rows11f = ts.collect(r11f); ts.render(rows11f, *ts.load_prices(f'{r11f}/hooks/tagteam-prices.json'))
-check('11-27#11 fast-mode turn not priced', rows11f[0]['cost'] is None)
+    def test_unknown_prev_and_no_negative_savings(self):
+        r = self.tree([{"event": "load_ok", "pid": 1, "sid": "new"}, {"event": "load_ok", "pid": 2, "sid": "n2", "prev": "o2"}],
+                      {"new": [turn('a', 1000)], "o2": [turn('x', 1000)], "n2": [turn('y', 5000)]})
+        rows = ts.collect(r)
+        self.assertIsNone(rows[0]['saved'])
+        self.assertIn('previous transcript not found', rows[0]['note'])
+        self.assertEqual(rows[1]['saved'], 0, 'context growing past before never goes negative')
 
-# review 11-27 #10: overhead (cache rebuild + handover write) and net
-full10 = {"m1": {"input": 1, "cache_write_5m": 1.25, "cache_write_1h": 2, "cache_read": 0.1, "output": 5}}
-nt = turn('b', 40_000); nt['message']['usage'] = {"input_tokens": 0, "cache_creation_input_tokens": 40_000, "cache_read_input_tokens": 0}
-r10b = tree([{"event": "load_ok", "pid": 1, "sid": "new", "prev": "old", "chars": 9000, "hw_chars": 4000}], {"old": [turn('a', 100_000)], "new": [nt]},
-            prices={"currency": "USD", "cache_read_per_mtok": {"m1": 0.1}})
-rows10b = ts.collect(r10b); h10 = ts.render(rows10b, *ts.load_prices(f'{r10b}/hooks/tagteam-prices.json'), full=full10)
-exp_over = 40_000 * (1.25 - 0.1) / 1e6 + 1000 * 5 / 1e6
-check('11-27#10 overhead = cache rebuild + handover write', abs(rows10b[0]['over'] - exp_over) < 1e-9)
-check('11-27#10 net shown = gross - overhead', f"{rows10b[0]['cost'] - exp_over:,.2f} USD" in h10 and 'Net saved (est.)' in h10 and 'floor' not in h10)
+    def test_sdk_sessions_left_out_and_no_pid_only_fallback(self):
+        r = self.tree([{"event": "load_ok", "pid": 7, "sid": "sdk", "prev": "o9"}, {"event": "load_ok", "pid": 8, "sid": "x1"},
+                       {"event": "load_ok", "pid": 8, "sid": "x2"}],
+                      {"o9": [turn('a', 90000)], "sdk": [dict(turn('b', 1000), entrypoint='sdk-cli')], "x1": [turn('c', 80000)], "x2": [turn('d', 1000)]})
+        rows = ts.collect(r)
+        self.assertTrue(all(x['sid'] != 'sdk' for x in rows))
+        self.assertTrue(all(x['before'] is None for x in rows if x['sid'] == 'x2'), 'a reused PID is not the previous transcript')
 
-# review 11-27 #13: failed clears listed; repeated load_ok counted once; page says when it was generated
-r13 = tree([{"event": "load_ok", "pid": 1, "sid": "new", "prev": "old"}, {"event": "load_ok", "pid": 1, "sid": "new", "prev": "old"},
-            {"event": "load_error", "pid": 1, "sid": "bad", "ts": "t9"}], {"old": [turn('a', 100_000)], "new": [turn('b', 1000)]})
-rows13 = ts.collect(r13)
-check('11-27#13 one row per clear, failed clear listed unmeasured', [r['sid'] for r in rows13] == ['new', 'bad'] and rows13[1]['saved'] is None and 'not measured' in rows13[1]['note'])
-h13 = ts.render(rows13, *ts.load_prices(f'{r13}/hooks/tagteam-prices.json'), events=ts.events_rows(r13))
-check('11-27#13 generated time and last event shown', 'Generated ' in h13 and 'last log event' in h13)
+    def test_failed_clears_listed_and_repeated_load_ok_counted_once(self):
+        r = self.tree([{"event": "load_ok", "pid": 1, "sid": "new", "prev": "old"}, {"event": "load_ok", "pid": 1, "sid": "new", "prev": "old"},
+                       {"event": "load_error", "pid": 1, "sid": "bad", "ts": "t9"}], {"old": [turn('a', 100_000)], "new": [turn('b', 1000)]})
+        rows = ts.collect(r)
+        self.assertEqual([x['sid'] for x in rows], ['new', 'bad'])
+        self.assertIsNone(rows[1]['saved'])
+        self.assertIn('not measured', rows[1]['note'])
+        page = ts.render(ts.summarize(rows, {}, 'missing'), events=ts.events_rows(r))
+        self.assertIn('Generated ', page)
+        self.assertIn('last log event t9', page)
 
-# review 11-27 #8: wake + duplicate first-prompt delivery is shown as such
-r8d = tree([{"event": "load_ok", "pid": 1, "sid": "new", "prev": "old"}, {"event": "rewake_ok", "sid": "new"},
-            {"event": "inject_wake_lost", "sid": "new"}, {"event": "inject_ok", "sid": "new"}], {"old": [turn('a', 100_000)], "new": [turn('b', 1000)]})
-check('11-27#8 lost wake rescued on first prompt: one delivery, labelled so', ts.collect(r8d)[0]['how'] == 'first prompt (wake lost)')
+    def test_loader_error_without_a_session_id_is_a_failed_clear(self):
+        rows = ts.collect(self.tree([{"event": "load_error", "pid": 1, "err": "UnicodeDecodeError", "ts": "t1"}]))
+        self.assertEqual(len(rows), 1)
+        self.assertIn('not measured', rows[0]['note'])
 
-# review fix 9: SDK session clears are not counted; no PID-only fallback
-r9 = tree([{"event": "load_ok", "pid": 7, "sid": "sdk", "prev": "o9"}, {"event": "load_ok", "pid": 8, "sid": "x1"}, {"event": "load_ok", "pid": 8, "sid": "x2"}],
-          {"o9": [turn('a', 90000)], "sdk": [dict(turn('b', 1000), entrypoint='sdk-cli')], "x1": [turn('c', 80000)], "x2": [turn('d', 1000)]})
-rows9 = ts.collect(r9)
-check('9 SDK session clear left out', all(r['sid'] != 'sdk' for r in rows9))
-check('9 PID reuse not used as previous transcript', all(r['before'] is None for r in rows9 if r['sid'] == 'x2'))
-# ---- review 11-27b ----
-# message copied into a second session file (resume / fork) is priced once
-rb = tempfile.mkdtemp(); pb = f'{rb}/projects/p'; os.makedirs(pb)
-open(f'{pb}/s1.jsonl', 'w').write(msg('dup', iso(today)))
-open(f'{pb}/s2.jsonl', 'w').write(msg('dup', iso(today)) + msg('own', iso(today)))
-sb, _ = ts.session_costs(rb, R, days=7, today=today)
-check('11-27b same API message in two session files priced once', abs(sb[-1][1] - 40.0) < 1e-9 and sb[-1][3] == 2)
-# old main transcript, subagent active today
-rc = tempfile.mkdtemp(); pc = f'{rc}/projects/p'; os.makedirs(f'{pc}/old/subagents')
-open(f'{pc}/old.jsonl', 'w').write(msg('o1', iso(today - _dt.timedelta(days=40))))
-os.utime(f'{pc}/old.jsonl', (0, 0))
-open(f'{pc}/old/subagents/a.jsonl', 'w').write(msg('o2', iso(today)))
-sc, _ = ts.session_costs(rc, R, days=7, today=today)
-check('11-27b old parent does not hide a subagent that worked today', abs(sc[-1][1] - 20.0) < 1e-9)
-# overhead: tiered rates, model-written chars only, no borrowed writer price
-fullT = {"h": {"input": 1, "cache_write_5m": 1.25, "cache_write_1h": 2, "cache_read": 0.1, "output": 5, "over_tokens": 100_000,
-               "over": {"input": 2, "cache_write_5m": 2.5, "cache_write_1h": 4, "cache_read": 0.5, "output": 10}}}
-ntT = turn('b', 150_000, model='h'); ntT['message']['usage'] = {"input_tokens": 50_000, "cache_creation_input_tokens": 100_000, "cache_read_input_tokens": 0}
-rT = tree([{"event": "load_ok", "pid": 1, "sid": "new", "prev": "old", "chars": 9000, "hw_chars": 4000}], {"old": [turn('a', 300_000, model='h')], "new": [ntT]},
-          prices={"currency": "USD", "cache_read_per_mtok": {"h": 0.1}})
-rowsT = ts.collect(rT); ts.render(rowsT, *ts.load_prices(f'{rT}/hooks/tagteam-prices.json'), full=fullT)
-check('11-27b overhead over the threshold uses the over-tier rates', abs(rowsT[0]['over'] - (100_000 * (2.5 - 0.5) / 1e6 + 1000 * 10 / 1e6)) < 1e-9)
-rS = tree([{"event": "load_ok", "pid": 1, "sid": "new", "prev": "old", "chars": 9000, "src": ["tail-only", "jobs"]}], {"old": [turn('a', 100_000)], "new": [nt]},
-          prices={"currency": "USD", "cache_read_per_mtok": {"m1": 0.1}})
-rowsS = ts.collect(rS); ts.render(rowsS, *ts.load_prices(f'{rS}/hooks/tagteam-prices.json'), full=full10)
-check('11-27b auto-extracted handover: no writing cost charged', abs(rowsS[0]['over'] - 40_000 * (1.25 - 0.1) / 1e6) < 1e-9)
-rW = tree([{"event": "load_ok", "pid": 1, "sid": "new", "prev": "old", "hw_chars": 4000}], {"old": [turn('a', 100_000, model='unpriced')], "new": [nt]},
-          prices={"currency": "USD", "cache_read_per_mtok": {"m1": 0.1}})
-rowsW = ts.collect(rW); ts.render(rowsW, *ts.load_prices(f'{rW}/hooks/tagteam-prices.json'), full=full10)
-check('11-27b writer model without a price: overhead unknown, not borrowed', rowsW[0]['over'] is None)
-# zero-saving clear still counts in the totals
-big = dict(nt); big['message'] = dict(nt['message'], id='bb')
-rZ = tree([{"event": "load_ok", "pid": 1, "sid": "new", "prev": "old", "hw_chars": 0}, {"event": "load_ok", "pid": 1, "sid": "n2", "prev": "o2", "hw_chars": 0}],
-          {"old": [turn('a', 100_000)], "new": [nt], "o2": [turn('c', 10_000)], "n2": [big]}, prices={"currency": "USD", "cache_read_per_mtok": {"m1": 0.1}})
-rowsZ = ts.collect(rZ); hZ = ts.render(rowsZ, *ts.load_prices(f'{rZ}/hooks/tagteam-prices.json'), full=full10)
-net = sum(r['cost'] for r in rowsZ) - sum(r['over'] for r in rowsZ)
-check('11-27b clear that saved nothing still adds its overhead to the totals', rowsZ[1]['saved'] == 0 and f'{net:,.2f} USD' in hZ)
-# loader error without a session id is still a failed row
-rE = tree([{"event": "load_error", "pid": 1, "err": "UnicodeDecodeError", "ts": "t1"}], {})
-check('11-27b loader error without sid listed as a failed clear', len(ts.collect(rE)) == 1 and 'not measured' in ts.collect(rE)[0]['note'])
-# report file: private, unique temp, no leftovers
-outd = tempfile.mkdtemp(); out = f'{outd}/r.html'
-subprocess.run([sys.executable, SCRIPT, '--root', rZ, '--out', out], check=True, capture_output=True)
-check('11-27b report written 0600 via a unique temp file', os.stat(out).st_mode & 0o777 == 0o600 and os.listdir(outd) == ['r.html'])
-# 11-27d token view: tokens per day counted (priced or not), plan share tile, automatic typing outcomes
-check('11-27d tokens per day in series', series[-1][4] > 0 and len(series[-1]) == 5)
-h7 = page
-check('11-27d page shows token KPIs and charts', 'Plan usage avoided' in h7 and 'Tokens per day' in h7 and '<svg' in h7)
-ro = tempfile.mkdtemp(); os.makedirs(f'{ro}/hooks/state'); now_s = _dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-open(f'{ro}/hooks/state/handover.log', 'w').write(''.join(json.dumps({'ts': now_s, **e}) + '\n' for e in [
-    {"event": "auto_clear_typed"}, {"event": "auto_continue_typed"}, {"event": "auto_clear_gave_up", "why": "keyboard or mouse used since the last prompt"},
-    {"event": "auto_clear_gave_up", "why": "a new turn started after Claude stopped"}, {"event": "auto_clear_typed", "ts": "2020-01-01 00:00:00"}]))
-oc = ts.auto_outcomes(ro)
-check('11-27d automatic typing outcomes grouped, old ones left out', ('/clear typed', 1, 'ok') in oc and ('continue typed', 1, 'ok') in oc
-      and ('/clear stood down: you were typing / mouse used', 1, 'stood') in oc and len(oc) == 4)
-print(f'{sum(results)} / {len(results)} passed'); sys.exit(0 if all(results) else 1)
+    # ---- prices ----
+    def test_bundled_price_table_is_next_to_the_script(self):
+        self.assertEqual(os.path.realpath(ts.PRICES), os.path.realpath(os.path.join(HOOKS, 'tagteam-prices.json')))
+        rates, cur = ts.load_prices(ts.PRICES)
+        self.assertEqual(cur, 'USD')
+        self.assertTrue(rates and ts.load_rates(ts.PRICES))
+
+    def test_missing_price_file_gives_no_figure(self):
+        r = self.tree([{"event": "load_ok", "pid": 1, "sid": "new", "prev": "old"}], {"old": [turn('a', 100000)], "new": [turn('b', 30000)]})
+        s = self.summary(r)
+        self.assertEqual(s['cost_txt'], 'no price file (missing)')
+        self.assertIsNone(s['rows'][0]['cost'])
+        self.assertIsNone(s['net'])
+
+    def test_cost_is_saved_times_rate(self):
+        r = self.tree([{"event": "load_ok", "pid": 1, "sid": "new", "prev": "old"}], {"old": [turn('a', 1_000_000)], "new": [turn('b', 2)]},
+                      prices={"currency": "USD", "cache_read_per_mtok": {"m1": 0.5}})
+        s = self.summary(r)
+        self.assertAlmostEqual(s['rows'][0]['cost'], 0.499999, places=5)
+        self.assertEqual(s['cost_txt'], '0.50 USD')
+
+    def test_null_price_leaves_cost_blank(self):
+        r = self.tree([{"event": "load_ok", "pid": 1, "sid": "new", "prev": "old"}], {"old": [turn('a', 1_000_000)], "new": [turn('b', 2)]},
+                      prices={"currency": "USD", "cache_read_per_mtok": {"m1": None}})
+        rows = ts.collect(r)
+        s = ts.summarize(rows, *ts.load_prices(f'{r}/prices.json'))
+        self.assertIsNone(s['rows'][0]['cost'])
+        self.assertEqual((s['cost_txt'], s['unpriced']), ('', ['m1']))
+        self.assertNotIn('cost', rows[0], 'input rows are not changed')
+        page = ts.render(s)
+        self.assertIn('no price for m1', page)
+        self.assertNotIn('0.00', page)
+
+    def test_prompt_length_tier(self):
+        tier = {"currency": "USD", "cache_read_per_mtok": {"m1": {"rate": 0.01, "over_tokens": 100000, "rate_over": 0.05}}}
+        over = self.tree([{"event": "load_ok", "pid": 1, "sid": "new", "prev": "old"}], {"old": [turn('a', 1_000_002)], "new": [turn('b', 2)]}, prices=tier)
+        self.assertAlmostEqual(self.summary(over)['rows'][0]['cost'], 0.05, delta=1e-6)
+        under = self.tree([{"event": "load_ok", "pid": 1, "sid": "new", "prev": "old"}], {"old": [turn('a', 50_002)], "new": [turn('b', 2)]}, prices=tier)
+        self.assertAlmostEqual(self.summary(under)['rows'][0]['cost'], 0.0005, delta=1e-9)
+        cross = self.tree([{"event": "load_ok", "pid": 1, "sid": "new", "prev": "old"}], {"old": [turn('a', 110_000)], "new": [turn('b', 90_000)]}, prices=tier)
+        self.assertAlmostEqual(self.summary(cross)['rows'][0]['cost'], 0.0055 - 0.0009, delta=1e-9, msg='both full requests priced at their own tier')
+
+    def test_fast_mode_turn_not_priced(self):
+        fast = turn('b', 90_000); fast['message']['usage']['speed'] = 'fast'
+        r = self.tree([{"event": "load_ok", "pid": 1, "sid": "new", "prev": "old"}], {"old": [turn('a', 110_000)], "new": [fast]}, prices=CR_M1)
+        self.assertIsNone(self.summary(r)['rows'][0]['cost'])
+
+    def test_overhead_and_net(self):
+        r = self.tree([{"event": "load_ok", "pid": 1, "sid": "new", "prev": "old", "chars": 9000, "hw_chars": 4000}],
+                      {"old": [turn('a', 100_000)], "new": [rebuilt('b', 40_000)]}, prices=CR_M1)
+        s = self.summary(r, FULL_M1)
+        over = 40_000 * (1.25 - 0.1) / 1e6 + 1000 * 5 / 1e6         # cache rebuild + handover write (4000 chars / 4)
+        self.assertAlmostEqual(s['rows'][0]['over'], over, places=12)
+        self.assertAlmostEqual(s['net'], s['rows'][0]['cost'] - over, places=12)
+        self.assertEqual(s['net_txt'], f"{s['net']:,.2f} USD")
+
+    def test_overhead_over_threshold_uses_over_tier(self):
+        full = {"h": {"input": 1, "cache_write_5m": 1.25, "cache_write_1h": 2, "cache_read": 0.1, "output": 5, "over_tokens": 100_000,
+                      "over": {"input": 2, "cache_write_5m": 2.5, "cache_write_1h": 4, "cache_read": 0.5, "output": 10}}}
+        first = rebuilt('b', 100_000, model='h'); first['message']['usage']['input_tokens'] = 50_000
+        r = self.tree([{"event": "load_ok", "pid": 1, "sid": "new", "prev": "old", "chars": 9000, "hw_chars": 4000}],
+                      {"old": [turn('a', 300_000, model='h')], "new": [first]}, prices={"currency": "USD", "cache_read_per_mtok": {"h": 0.1}})
+        self.assertAlmostEqual(self.summary(r, full)['rows'][0]['over'], 100_000 * (2.5 - 0.5) / 1e6 + 1000 * 10 / 1e6, places=12)
+
+    def test_auto_extracted_handover_has_no_writing_cost(self):
+        r = self.tree([{"event": "load_ok", "pid": 1, "sid": "new", "prev": "old", "chars": 9000, "src": ["tail-only", "jobs"]}],
+                      {"old": [turn('a', 100_000)], "new": [rebuilt('b', 40_000)]}, prices=CR_M1)
+        self.assertAlmostEqual(self.summary(r, FULL_M1)['rows'][0]['over'], 40_000 * (1.25 - 0.1) / 1e6, places=12)
+
+    def test_writer_model_without_price_leaves_overhead_unknown(self):
+        r = self.tree([{"event": "load_ok", "pid": 1, "sid": "new", "prev": "old", "hw_chars": 4000}],
+                      {"old": [turn('a', 100_000, model='unpriced')], "new": [rebuilt('b', 40_000)]}, prices=CR_M1)
+        s = self.summary(r, FULL_M1)
+        self.assertIsNone(s['rows'][0]['over'], 'no borrowed price')
+        self.assertIsNone(s['net'])
+
+    def test_zero_saving_clear_still_adds_its_overhead(self):
+        r = self.tree([{"event": "load_ok", "pid": 1, "sid": "new", "prev": "old", "hw_chars": 0},
+                       {"event": "load_ok", "pid": 1, "sid": "n2", "prev": "o2", "hw_chars": 0}],
+                      {"old": [turn('a', 100_000)], "new": [rebuilt('b', 40_000)], "o2": [turn('c', 10_000)], "n2": [rebuilt('bb', 40_000)]},
+                      prices=CR_M1)
+        s = self.summary(r, FULL_M1)
+        self.assertEqual(s['rows'][1]['saved'], 0)
+        self.assertAlmostEqual(s['net'], sum(x['cost'] for x in s['rows']) - sum(x['over'] for x in s['rows']), places=12)
+
+    def test_message_cost(self):
+        u = {"input_tokens": 2, "cache_creation_input_tokens": 13375, "cache_read_input_tokens": 29199, "output_tokens": 237,
+             "cache_creation": {"ephemeral_1h_input_tokens": 13375, "ephemeral_5m_input_tokens": 0}}
+        self.assertAlmostEqual(ts.message_cost(u, "m", R), 0.1175878, places=9, msg='1h cache write')
+        self.assertAlmostEqual(ts.message_cost({"cache_creation_input_tokens": 1_000_000}, "m", R), 5, places=9, msg='no breakdown: 5m write')
+        self.assertAlmostEqual(ts.message_cost({"cache_read_input_tokens": 200_000}, "h", R), 0.01, places=9, msg='over tier')
+        self.assertIsNone(ts.message_cost(dict(u, speed="fast"), "m", R))
+        self.assertIsNone(ts.message_cost(u, "x", R))
+
+    # ---- spend and tokens per day ----
+    def test_sessions_per_day(self):
+        p = f'{self.tmp}/r/projects/p'
+        write(f'{p}/s1.jsonl', msg('a', iso(TODAY)) + msg('a', iso(TODAY)))
+        write(f'{p}/s1/subagents/x.jsonl', msg('b', iso(TODAY)))
+        write(f'{p}/s2.jsonl', msg('c', iso(TODAY - DAY)))
+        write(f'{p}/s3.jsonl', msg('d', iso(TODAY - 30 * DAY)))
+        write(f'{p}/s4.jsonl', msg('e', iso(TODAY), ep='sdk-cli'))                                    # automated run
+        write(f'{p}/s5.jsonl', json.dumps({"type": "assistant", "timestamp": iso(TODAY),
+                                           "message": {"id": "f", "model": "m", "usage": {"output_tokens": 1}}}) + "\n")   # no entrypoint
+        series, _ = ts.session_costs(f'{self.tmp}/r', R, days=7, today=TODAY)
+        self.assertEqual(len(series), 7)
+        self.assertEqual(series[-1][0], TODAY, 'oldest first')
+        self.assertAlmostEqual(series[-1][1], 40.0, places=9, msg='main + subagent, duplicate id once, sdk/unmarked left out')
+        self.assertEqual(series[-1][2:4], (1, 2))
+        self.assertEqual(series[-1][4], 2_000_000, 'tokens per day counted')
+        self.assertAlmostEqual(series[-2][1], 20.0, places=9)
+        self.assertEqual(sum(x[2] for x in series), 2, '30-day-old session left out')
+        os.symlink(p, f'{self.tmp}/r/projects/alias')
+        again, _ = ts.session_costs(f'{self.tmp}/r', R, days=7, today=TODAY)
+        self.assertEqual([x[1:] for x in again], [x[1:] for x in series], 'symlinked project dir counted once')
+
+    def test_spend_on_request_day_and_clear_linked_sessions_are_one_chain(self):
+        root = f'{self.tmp}/r'
+        write(f'{root}/projects/p/c1.jsonl', msg('g', iso(TODAY - DAY)) + msg('h', iso(TODAY)))
+        write(f'{root}/projects/p/c2.jsonl', msg('i', iso(TODAY)))
+        write(f'{root}/hooks/state/handover.log', json.dumps({"event": "load_ok", "pid": 1, "sid": "c2", "prev": "c1"}) + '\n')
+        s, _ = ts.session_costs(root, R, days=7, today=TODAY)
+        self.assertAlmostEqual(s[-2][1], 20, places=9)
+        self.assertAlmostEqual(s[-1][1], 40, places=9)
+        self.assertEqual(s[-1][2], 1)
+
+    def test_revised_usage_last_record_wins(self):
+        write(f'{self.tmp}/r/projects/p/s.jsonl', msg('q', iso(TODAY), out=10) + msg('q', iso(TODAY)))
+        s, _ = ts.session_costs(f'{self.tmp}/r', R, days=7, today=TODAY)
+        self.assertAlmostEqual(s[-1][1], 20.0, places=9)
+
+    def test_message_copied_into_a_second_session_priced_once(self):
+        write(f'{self.tmp}/r/projects/p/s1.jsonl', msg('dup', iso(TODAY)))
+        write(f'{self.tmp}/r/projects/p/s2.jsonl', msg('dup', iso(TODAY)) + msg('own', iso(TODAY)))
+        s, _ = ts.session_costs(f'{self.tmp}/r', R, days=7, today=TODAY)
+        self.assertAlmostEqual(s[-1][1], 40.0, places=9)
+        self.assertEqual(s[-1][3], 2)
+
+    def test_old_parent_does_not_hide_a_subagent_that_worked_today(self):
+        p = f'{self.tmp}/r/projects/p'
+        write(f'{p}/old.jsonl', msg('o1', iso(TODAY - 40 * DAY))); os.utime(f'{p}/old.jsonl', (0, 0))
+        write(f'{p}/old/subagents/a.jsonl', msg('o2', iso(TODAY)))
+        s, _ = ts.session_costs(f'{self.tmp}/r', R, days=7, today=TODAY)
+        self.assertAlmostEqual(s[-1][1], 20.0, places=9)
+
+    # ---- automatic typing outcomes ----
+    def test_auto_outcomes_grouped_old_ones_left_out(self):
+        now = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        r = self.tree([{'ts': now, **e} for e in [
+            {"event": "auto_clear_typed"}, {"event": "auto_continue_typed"},
+            {"event": "auto_clear_gave_up", "why": "a new turn started after Claude stopped"},
+            {"event": "auto_continue_gave_up", "why": "claude exited"}]] + [{"event": "auto_clear_typed", "ts": "2020-01-01 00:00:00"}])
+        self.assertEqual(sorted(ts.auto_outcomes(r)), sorted([
+            ('/clear typed', 1, 'ok'), ('continue typed', 1, 'ok'),
+            ('/clear stood down: new turn started', 1, 'stood'), ('continue stood down: claude exited', 1, 'stood')]))
+
+    # ---- logs from before the first release (compatibility only) ----
+    def test_prerelease_log_events(self):
+        now = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        r = self.tree([{"event": "load_ok", "pid": 1, "sid": "w1"}, {"event": "rewake_ok", "sid": "w1"},
+                       {"event": "load_ok", "pid": 1, "sid": "w2"}, {"event": "rewake_ok", "sid": "w2"}, {"event": "wake_confirmed", "sid": "w2"},
+                       {"event": "load_ok", "pid": 1, "sid": "w3"}, {"event": "rewake_emitted", "sid": "w3"},
+                       {"event": "inject_wake_lost", "sid": "w3"}, {"event": "inject_ok", "sid": "w3"},
+                       {"event": "auto_clear_gave_up", "ts": now, "why": "keyboard or mouse used since the last prompt"}])
+        self.assertEqual([x['how'] for x in ts.collect(r)], ['not delivered', 'auto (continue typed)', 'first prompt'],
+                         'an unconfirmed wake is not a delivery; a confirmed one is automatic; a lost wake rescued once')
+        self.assertIn(('/clear stood down: you were typing or using the mouse', 1, 'stood'), ts.auto_outcomes(r))
+        self.assertEqual(ts.prerelease({"event": "load_ok", "sid": "x"}), [{"event": "load_ok", "sid": "x"}])
+
+    # ---- the page ----
+    def test_page_end_to_end(self):
+        r = self.tree([{"event": "load_ok", "pid": 1, "sid": "new", "prev": "old", "chars": 500, "ts": "t1"}, {"event": "inject_ok", "sid": "new"}],
+                      {"old": [turn('a', 100000)], "new": [turn('c', 30000), turn('d', 40000)]})
+        before = {p: os.path.getmtime(p) for p in [f'{r}/hooks/state/handover.log', f'{r}/projects/p/old.jsonl']}
+        out = subprocess.run([sys.executable, SCRIPT, '--root', r], capture_output=True, text=True)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        with open(f'{r}/hooks/state/tagteam-savings.html') as f: page = f.read()
+        for text in ('130k', 'Page', 'Plan usage avoided', 'Tokens per day', '<svg', 'Rerun the command to refresh.'):
+            self.assertIn(text, page)
+        self.assertNotIn('taskbar', page)
+        self.assertTrue(all(os.path.getmtime(p) == t for p, t in before.items()), 'inputs untouched')
+        self.assertIn('Reload the page to refresh.', ts.build(r, refresh='Reload the page to refresh.'))
+
+    def test_report_file_private_via_unique_temp(self):
+        r = self.tree([{"event": "load_ok", "pid": 1, "sid": "new", "prev": "old"}], {"old": [turn('a', 100_000)], "new": [turn('b', 1000)]})
+        outd = tempfile.mkdtemp(dir=self.tmp); out = f'{outd}/r.html'
+        subprocess.run([sys.executable, SCRIPT, '--root', r, '--out', out], check=True, capture_output=True)
+        self.assertEqual(os.stat(out).st_mode & 0o777, 0o600)
+        self.assertEqual(os.listdir(outd), ['r.html'])
+
+
+if __name__ == '__main__':
+    r = unittest.main(exit=False, verbosity=2).result
+    print(f'{r.testsRun - len(r.failures) - len(r.errors)} / {r.testsRun} passed')
+    sys.exit(0 if r.wasSuccessful() else 1)

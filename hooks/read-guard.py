@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """PreToolUse(Read): refuse the FIRST whole-file read of a large text file.
 Second attempt on the same file in the same session passes, so nothing is ever blocked for good.
-Main session only (owner 2026-11-26): in subagents every refusal was edit bookkeeping and 10 of 13 read the whole file anyway.
-Cheap (review 11-27 #16): the seen-state is checked before the file is touched; counting stops at the limit; a file
+Main session only: in subagents the refusals were mostly edit bookkeeping and most read the whole file anyway.
+Cheap: the seen-state is checked before the file is touched; counting stops at the limit; a file
 over BYTE_LIMIT counts as large whatever its line count (one huge line costs as much as many)."""
 import json, os, sys, hashlib
 os.umask(0o077)   # the seen-list holds file paths: owner-only

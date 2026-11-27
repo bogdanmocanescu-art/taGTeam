@@ -1,32 +1,40 @@
 """Shared helpers for the handover hooks.
 One state file per terminal (claude process): session id, transcript, process start time, and the background
-work still live when the last /clear happened ('book'). Each /clear rotates it once, under a lock.
+work last seen running at the last /clear ('book', rebuilt from transcript records). Each /clear rotates it once,
+under a lock.
 CLAUDE_PID_OVERRIDE / CLAUDE_PID_START_OVERRIDE (env) are for the test suite only."""
 import fcntl, glob, json, os, re, time
 from contextlib import contextmanager
 from datetime import datetime
 H = lambda *p: os.path.join(os.path.expanduser('~/.claude'), *p)
-os.umask(0o077)   # handovers and state hold prompts and paths: owner-only (review 11-27 #5)
+os.umask(0o077)   # handovers and state hold prompts and paths: owner-only
 
-def private(*dirs):
-    """Create the dirs owner-only and tighten every file in them, every time: a private dir does not make the files
-    in it private (review 11-27b: two pid-*.md files stayed 0664 inside a 0700 dir)."""
+# Files TaGTeam owns. The state folder is shared with other hooks, so only these names are ever tightened.
+OWNED = re.compile(r'^(?:pid-\d+\.md|pending-\d+-|clear-\d+-|lock-\d+$|session-pid-\d+\.json|auto-clear-(?:on|off|\d+|typing\.lock)$'
+                   r'|ctx-[0-9a-f]{16}$|read-guard-[0-9a-f]{16}$|handover\.log|tagteam-savings)')
+
+def private(*dirs, files=True):
+    """Create the dirs owner-only. With files=True also tighten TaGTeam's own files in them: a private dir does not
+    make the files in it private, and Claude writes pid-<PID>.md with its own umask."""
     for d in dirs:
         try:
             os.makedirs(d, exist_ok=True)
             if os.stat(d).st_mode & 0o077: os.chmod(d, 0o700)
+            if not files: continue
             with os.scandir(d) as it:
                 for e in it:
                     try:
-                        if e.is_file(follow_symlinks=False) and e.stat(follow_symlinks=False).st_mode & 0o077: os.chmod(e.path, 0o600)
+                        if (OWNED.match(e.name) and e.is_file(follow_symlinks=False)
+                                and e.stat(follow_symlinks=False).st_mode & 0o077): os.chmod(e.path, 0o600)
                     except OSError: pass
         except OSError: pass
 
 def expire_copies(days=7):
-    """Delivered handover copies (.loaded-*), clear markers and old wake files (.woken-*, from the retired rewake hook)
-    are kept a week, then deleted. Then sweep(): files of closed terminals and old sessions."""
+    """Delivered handover copies (.loaded-*) and clear markers are kept a week, then deleted. Then sweep(): files of
+    closed terminals and old sessions."""
+    private(H('hooks', 'state'))
     cut = time.time() - days * 86400
-    for f in (glob.glob(H('handovers', '*.md.loaded-*')) + glob.glob(H('handovers', '*.md.woken-*'))
+    for f in (glob.glob(H('handovers', '*.md.loaded-*'))
               + glob.glob(H('handovers', '*.md.none')) + glob.glob(H('hooks', 'state', 'clear-*'))):
         try:
             if os.path.getmtime(f) < cut: os.remove(f)
@@ -34,18 +42,22 @@ def expire_copies(days=7):
     sweep(days)
 
 LOG_MAX = 5 * 1024 * 1024
+
+def read(path):
+    with open(path, errors='replace') as f: return f.read()
+
 def _start_of(pid):
     """Real start time of a running PID (ignores the test override), None when no such process."""
     try:
-        ticks = int(open(f'/proc/{pid}/stat').read().rsplit(')', 1)[1].split()[19])
-        btime = next(int(l.split()[1]) for l in open('/proc/stat') if l.startswith('btime'))
+        ticks = int(read(f'/proc/{pid}/stat').rsplit(')', 1)[1].split()[19])
+        btime = next(int(l.split()[1]) for l in read('/proc/stat').splitlines() if l.startswith('btime'))
         return btime + ticks / os.sysconf('SC_CLK_TCK')
     except Exception: return None
 
 _PID_FILES = [(H('hooks', 'state'), re.compile(r'^(?:lock|auto-clear)-(\d+)$|^session-pid-(\d+)\.json$')),
               (H('handovers'), re.compile(r'^pid-(\d+)\.md$|^pending-(\d+)-\d+-.+\.md$'))]
 def sweep(days=7):
-    """Keep TaGTeam's own files bounded (owner 2026-11-27). Deletes, once older than `days`:
+    """Keep TaGTeam's own files bounded. Deletes, once older than `days`:
     per-terminal files (lock, session state, auto-clear arm, handover, undelivered pending) whose claude process is gone
     or was replaced by a newer process with the same PID; per-session ctx-* and read-guard-* files.
     A live terminal's files are never touched. handover.log rolls to handover.log.1 past LOG_MAX (one old copy kept)."""
@@ -72,13 +84,6 @@ def sweep(days=7):
         if os.path.getsize(lg) > LOG_MAX: os.replace(lg, lg + '.1')
     except OSError: pass
 
-def log_lines():
-    """Every handover.log line, the rolled copy first."""
-    for f in (H('hooks', 'state', 'handover.log.1'), H('hooks', 'state', 'handover.log')):
-        try:
-            with open(f, errors='replace') as fh: yield from fh
-        except OSError: pass
-
 # Secrets that must never be copied into a handover, the job book or the log.
 _KEYNAME = (r'(?i)((?<![\w-])["\']?[\w.-]*?(?:api[_-]?key|access[_-]?key|private[_-]?key|secret[_-]?key|client[_-]?secret'
             r'|secret|token|passw(?:or)?d|passphrase|pwd|credentials?)["\']?\s*[:=]\s*)')
@@ -89,12 +94,13 @@ _SECRET = [re.compile(p) for p in (
     r'|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})',
     r'(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{16,}',
     r'(?i)([a-z][a-z0-9+.-]*://[^/\s:@]+:)[^@\s/]+@',
-    # NAME = value / "name": "value" for credential-like names, quoted (spaces allowed) or bare (review 11-27b:
-    # {"password": "two words"}, PASSWORD="two words" and PASSWORD=123456789 all got through).
+    # NAME = value / "name": "value" for credential-like names, quoted (spaces allowed) or bare, so
+    # {"password": "two words"}, PASSWORD="two words" and PASSWORD=123456789 are all caught.
     _KEYNAME + r'(["\'])[^"\'\n]{4,}?\2',
     _KEYNAME + r'(?![\'"])()[^\s"\'`,;)}\]]{4,}')]
 
 def redact(s):
+    """Replace text matching known credential patterns with [REDACTED]. Pattern matching, not a guarantee."""
     if not isinstance(s, str) or not s: return s
     for i, rx in enumerate(_SECRET):
         if i == 2: s = rx.sub(lambda m: m.group(1) + ' [REDACTED]', s)
@@ -105,7 +111,7 @@ def redact(s):
 
 def cut(s, cap, where=''):
     """Shorten s to about cap chars without ever ending inside a ``` code block, and say what was cut and where the
-    full text is (review 11-27 #6: a half sudo command was handed on as if whole)."""
+    full text is: half a command must never be handed on as if it were whole."""
     if len(s) <= cap: return s
     head = s[:cap]
     if head.count('```') % 2:                      # cut fell inside a code block: keep the whole block, or drop it
@@ -119,19 +125,15 @@ def claude_pid():
     p = os.getppid()
     while p > 1:
         try:
-            if open(f'/proc/{p}/comm').read().strip() == 'claude': return p
-            p = int(open(f'/proc/{p}/stat').read().rsplit(')', 1)[1].split()[1])
+            if read(f'/proc/{p}/comm').strip() == 'claude': return p
+            p = int(read(f'/proc/{p}/stat').rsplit(')', 1)[1].split()[1])
         except Exception: return None
     return None
 
 def proc_start(pid):
     """Epoch when this process started; tells a reused PID apart from the original terminal."""
     if os.environ.get('CLAUDE_PID_START_OVERRIDE'): return float(os.environ['CLAUDE_PID_START_OVERRIDE'])
-    try:
-        ticks = int(open(f'/proc/{pid}/stat').read().rsplit(')', 1)[1].split()[19])
-        btime = next(int(l.split()[1]) for l in open('/proc/stat') if l.startswith('btime'))
-        return btime + ticks / os.sysconf('SC_CLK_TCK')
-    except Exception: return None
+    return _start_of(pid)
 
 def handover_path(pid=None):
     pid = pid or claude_pid()
@@ -147,15 +149,15 @@ def clear_marker(pid, sid):
 MAX_AGE = 24 * 3600
 def handover_usable(p, pid, since=0.0):
     """The one rule for 'this pid-<PID>.md belongs to the session being cleared' (loader and auto-clear share it):
-    written by this claude process, less than 24h old, and after that session became current in this terminal
-    (review 11-27b: a file written in session A must not be handed on when unrelated session B is cleared)."""
+    written by this claude process, less than 24h old, and after that session became current in this terminal, so a
+    file written in session A is not handed on when an unrelated session B is cleared."""
     try: mt = os.path.getmtime(p)
     except (OSError, TypeError): return False
     return time.time() - mt < MAX_AGE and mt >= (proc_start(pid) or float('inf')) and mt >= (since or 0)
 
 def log(event, **kw):
     try:
-        private(H('hooks', 'state'))
+        private(H('hooks', 'state'), files=False)
         with open(H('hooks', 'state', 'handover.log'), 'a') as f:
             f.write(json.dumps({"ts": time.strftime('%Y-%m-%d %H:%M:%S'), "pid": claude_pid(), "event": event,
                                 **{k: redact(v) if isinstance(v, str) else v for k, v in kw.items()}}) + '\n')
@@ -164,8 +166,9 @@ def log(event, **kw):
 @contextmanager
 def terminal_lock(pid, wait=15):
     """Yields True when the lock is held, False on timeout. A caller that gets False must not touch the
-    terminal's state or handover files (review 11-27 #7): it leaves the work for the next hook to retry."""
-    private(H('hooks', 'state'), H('handovers'))
+    terminal's state or handover files: it leaves the work for the next hook to retry."""
+    private(H('hooks', 'state'), files=False)
+    private(H('handovers'))
     f = open(H('hooks', 'state', f'lock-{pid}'), 'w'); t = time.time(); got = False
     while True:
         try: fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB); got = True; break
@@ -177,9 +180,9 @@ def terminal_lock(pid, wait=15):
 
 def load_state(pid=None):
     """This terminal's state, only when the process generation is verified (PID + start time match).
-    No start time readable = no state: a PID-only match could be a reused PID (review 11-27 #7)."""
+    No start time readable = no state: a PID-only match could be a reused PID."""
     pid = pid or claude_pid()
-    try: s = json.load(open(H('hooks', 'state', f'session-pid-{pid}.json')))
+    try: s = json.loads(read(H('hooks', 'state', f'session-pid-{pid}.json')))
     except Exception: return {}
     if not isinstance(s, dict): return {}
     st = proc_start(pid)
@@ -188,8 +191,9 @@ def load_state(pid=None):
 
 def record_session(sid, tp):
     """Remember this terminal's session (caller holds the terminal lock). On a new session id (a /clear), keep the old
-    one as 'prev' and carry forward the background work still live in it. Returns False for a session this terminal
-    has already left: a delayed hook from an older session must never move the state backward (review 11-27b)."""
+    one as 'prev' and carry forward the background work last seen in it. Returns False for a session this terminal
+    has already left (a delayed hook from an older session must never move the state backward) and when the state
+    could not be saved, so the caller leaves everything in place for the next hook to retry."""
     pid = claude_pid()
     if not pid or not sid or not proc_start(pid): return False
     p = H('hooks', 'state', f'session-pid-{pid}.json')
@@ -210,9 +214,10 @@ def record_session(sid, tp):
                    "past": ((cur.get('past') or []) + ([cur['sid']] if cur.get('sid') else []))[-200:],
                    "prev": {"sid": cur.get('sid'), "tp": cur.get('tp'), "since": cur.get('since')} if cur.get('sid') else {}}
         os.makedirs(os.path.dirname(p), exist_ok=True)
-        tmp = p + '.tmp'; json.dump(new, open(tmp, 'w')); os.replace(tmp, p)
+        with open(p + '.tmp', 'w') as f: json.dump(new, f)
+        os.replace(p + '.tmp', p)
         return True
-    except Exception as e: log('record_error', err=repr(e)); return True
+    except Exception as e: log('record_error', err=repr(e)); return False
 
 def _ts(d):
     try: return datetime.fromisoformat(d['timestamp'].replace('Z', '+00:00')).timestamp()
@@ -226,7 +231,7 @@ _REPL_WRITE = re.compile(r'(?:>>?\s*|Write\(\s*\{[^}]*?file_path\s*:\s*)[\'"`]?(
 def transcript_tail(tp, since=0.0, n=10):
     """Last n typed user prompts and assistant texts of the main thread (no subagents, no tool output) after
     `since`, plus handover files the session wrote. Reads the end of the file and widens once unless it already has n
-    messages or reached back past `since` (review 11-27b: one short reply must not hide the instruction before it)."""
+    messages or reached back past `since`, so one short reply does not hide the instruction before it."""
     out, writes = [], []
     if not tp or not os.path.isfile(tp): return out, writes
     for max_bytes in (4_000_000, 40_000_000):
@@ -281,7 +286,7 @@ def _text(c):
     return ''
 
 def _desc(name, inp):
-    """Short, redacted label only: never the command line or full prompt (review 11-27 #5)."""
+    """Short, redacted label only: never the command line or full prompt."""
     if name == 'Bash':
         d = inp.get('description') or ''
         return redact(d or f"`{(str(inp.get('command', '')).split() or ['?'])[0][:40]} ...`")
@@ -309,22 +314,84 @@ def _launch(n, inp, r, text):
         if m: return None, None, None, m.group(1)
     return None, None, None, None
 
+def _notification_text(d):
+    """The text of a genuine task notification carried by this transcript record, else None. Three record shapes carry
+    one: the delivered user message, the queue entry the harness writes when a job ends mid-turn (often the only
+    record), and a queued task-notification command. A notification quoted in assistant text or tool output never
+    matches."""
+    c = (d.get('message') or {}).get('content')
+    if d.get('type') == 'user' and isinstance(c, str) and c.lstrip().startswith('<task-notification>'): return c
+    if (d.get('type') == 'queue-operation' and d.get('operation') == 'enqueue' and isinstance(d.get('content'), str)
+            and d['content'].lstrip().startswith('<task-notification>')): return d['content']
+    a = (d.get('attachment') or {}) if d.get('type') == 'attachment' else {}
+    if a.get('type') == 'queued_command' and a.get('commandMode') == 'task-notification' and isinstance(a.get('prompt'), str):
+        return a['prompt']
+    return None
+
+def _notices(text):
+    """(task id, status, paused) for each notification block. paused: the agent stopped with background work of its
+    own still running, so it is not done. Only the metadata is searched: the agent's own report may quote the words."""
+    for blk in re.findall(r'<task-notification>.*?</task-notification>', text, re.S):
+        m = re.search(r'<task-id>([^<]+)</task-id>.*?<status>(\w+)</status>', blk, re.S)
+        if not m: continue
+        meta = re.sub(r'<result>.*?(?:</result>|$)', '', blk, flags=re.S)
+        paused = bool(re.search(r'waiting on its own background work|background work of its own still running', meta))
+        yield m.group(1).strip(), m.group(2).lower(), paused
+
+class _Book:
+    """The job book while transcripts are read: live jobs, finished agents (which SendMessage can resume), and ids
+    whose end was seen (an end recorded before its launch result must not bring the job back)."""
+    def __init__(self, book):
+        self.live = dict((book or {}).get('live') or {})
+        self.done = dict((book or {}).get('done') or {})
+        self.ended = set()
+
+    def drop(self, key, by_name=False):
+        self.ended.add(key)
+        for k in [k for k, j in self.live.items() if k == key or (by_name and j.get('name') == key)]:
+            j = self.live.pop(k)
+            if j['kind'] == 'agent': self.done[k] = j
+
+    def resume(self, key, ts):
+        j = self.done.pop(key, None) or next((self.done.pop(k) for k, x in list(self.done.items()) if x.get('name') == key), None)
+        if j: self.live[j['id']] = dict(j, ts=ts); self.ended.discard(j['id'])
+
+    def notice(self, text):
+        for tid, status, paused in _notices(text):
+            if paused:
+                if tid in self.live: self.live[tid]['paused'] = True
+            elif status in _DONE: self.drop(tid)
+
+    def result(self, call, b, r, ts):
+        """Apply one tool result to the call it answers. Failed or refused calls change nothing."""
+        n, inp, t0 = call
+        text = _text(b.get('content'))
+        if b.get('is_error') or (isinstance(r, str) and r.lstrip().lower().startswith('error')): return
+        if isinstance(r, dict) and (r.get('success') is False or r.get('error')): return
+        if n in ('TaskStop', 'CronDelete', 'SendMessage'):
+            if not isinstance(r, dict) and _REFUSED.search((text or str(r or ''))[:300]): return
+            if n == 'TaskStop': self.drop(str(inp.get('task_id') or inp.get('shell_id')), by_name=True)
+            elif n == 'CronDelete': self.drop(str(inp.get('id')))
+            else: self.resume(str(inp.get('to')), ts)
+            return
+        jid, kind, out, fg = _launch(n, inp, r, text)
+        if fg:   # foreground agent: finished, can be resumed with SendMessage
+            self.done[fg] = {"kind": "agent", "id": fg, "ts": t0, "desc": _desc(n, inp), **({'name': inp['name']} if inp.get('name') else {})}
+        if not jid or jid in self.ended: return   # not launched, or its completion came first
+        j = {"kind": kind, "id": jid, "ts": t0, "desc": _desc(n, inp)}
+        if kind == 'cron': j['recurring'] = (r.get('recurring') if isinstance(r, dict) and 'recurring' in r
+                                             else inp.get('recurring', True) is not False)
+        if kind == 'agent' and inp.get('name'): j['name'] = inp['name']
+        if out: j['output'] = out
+        self.live[jid] = j
+
 def running_jobs(tps, book=None, missing_ok=True):
     """Read transcripts (oldest first) on top of `book` ({'live': {id: job}, 'done': {id: agent job}}).
     A job counts only once its tool result confirms the launch; it leaves on a real task-notification with a done
     status, a successful TaskStop/CronDelete, a one-shot cron firing, or 7-day expiry of a recurring cron.
     A successful SendMessage to a finished agent makes it live again. Returns (book, ok); ok=False if a transcript
     exists but could not be read."""
-    book = {'live': dict((book or {}).get('live') or {}), 'done': dict((book or {}).get('done') or {})}
-    live, done, pending, ended, ok = book['live'], book['done'], {}, set(), True
-    def drop(key, by_name=False):
-        ended.add(key)
-        for k in [k for k, j in live.items() if k == key or (by_name and j.get('name') == key)]:
-            j = live.pop(k)
-            if j['kind'] == 'agent': done[k] = j
-    def resume(key, ts):
-        j = done.pop(key, None) or next((done.pop(k) for k, x in list(done.items()) if x.get('name') == key), None)
-        if j: live[j['id']] = dict(j, ts=ts); ended.discard(j['id'])
+    bk, pending, ok = _Book(book), {}, True
     for tp in tps:
         if not tp or not os.path.isfile(tp):
             if not missing_ok: ok = False
@@ -332,7 +399,8 @@ def running_jobs(tps, book=None, missing_ok=True):
         try:
             with open(tp, 'rb') as f:
                 for line in f:
-                    tool = re.search(_TOOLS, line) if b'"tool_use"' in line else None
+                    # cheap byte checks first: most lines are none of these
+                    tool = b'"tool_use"' in line and re.search(_TOOLS, line)
                     res = pending and b'"tool_use_id"' in line and any(
                         i.decode() in pending for i in re.findall(rb'"tool_use_id":\s*"([^"]+)"', line))
                     note = b'<task-notification>' in line
@@ -343,64 +411,25 @@ def running_jobs(tps, book=None, missing_ok=True):
                     if d.get('isSidechain'): continue
                     ts, c = _ts(d), (d.get('message') or {}).get('content')
                     if fire and d.get('subtype') == 'scheduled_task_fire':
-                        j = live.get(d.get('taskId'))
-                        if j and j['kind'] == 'cron' and not j.get('recurring', True): drop(d['taskId'])
-                    # genuine notifications only: the delivered user-message string, or the queued entry the harness
-                    # writes when the job ends mid-turn (often the only record). Quotes in text/tool output never match.
-                    nt = None
-                    if note and d.get('type') == 'user' and isinstance(c, str) and c.lstrip().startswith('<task-notification>'): nt = c
-                    elif note and d.get('type') == 'queue-operation' and d.get('operation') == 'enqueue' \
-                            and isinstance(d.get('content'), str) and d['content'].lstrip().startswith('<task-notification>'):
-                        nt = d['content']                 # queued, session ended before delivery
-                    elif note and d.get('type') == 'attachment':
-                        a = d.get('attachment') or {}
-                        if a.get('type') == 'queued_command' and a.get('commandMode') == 'task-notification' and isinstance(a.get('prompt'), str):
-                            nt = a['prompt']
-                    if nt:
-                        for blk in re.findall(r'<task-notification>.*?</task-notification>', nt, re.S):
-                            m = re.search(r'<task-id>([^<]+)</task-id>.*?<status>(\w+)</status>', blk, re.S)
-                            # an agent that stopped with its own background work still running is paused, not done
-                            if not m: continue
-                            meta = re.sub(r'<result>.*?(?:</result>|$)', '', blk, flags=re.S)   # the agent's own report may quote these words
-                            if re.search(r'waiting on its own background work|background work of its own still running', meta):
-                                if m.group(1).strip() in live: live[m.group(1).strip()]['paused'] = True   # not done
-                            elif m.group(2).lower() in _DONE: drop(m.group(1).strip())
+                        j = bk.live.get(d.get('taskId'))
+                        if j and j['kind'] == 'cron' and not j.get('recurring', True): bk.drop(d['taskId'])
+                    nt = _notification_text(d) if note else None
+                    if nt: bk.notice(nt)
                     if not isinstance(c, list): continue
                     for b in c:
                         if not isinstance(b, dict): continue
                         if b.get('type') == 'tool_use' and tool:
-                            n, inp = b.get('name'), b.get('input') or {}
-                            if n in _KINDS or n in ('TaskStop', 'CronDelete', 'SendMessage'):
-                                pending[b.get('id')] = (n, inp, ts)
+                            if b.get('name') in _KINDS or b.get('name') in ('TaskStop', 'CronDelete', 'SendMessage'):
+                                pending[b.get('id')] = (b.get('name'), b.get('input') or {}, ts)
                         elif b.get('type') == 'tool_result' and b.get('tool_use_id') in pending:
-                            n, inp, t0 = pending.pop(b['tool_use_id'])
-                            r = d.get('toolUseResult')   # structured result; Code Mode logs inner calls the same way
-                            text = _text(b.get('content'))
-                            if b.get('is_error') or (isinstance(r, str) and r.lstrip().lower().startswith('error')): continue
-                            if isinstance(r, dict) and (r.get('success') is False or r.get('error')): continue   # structured failure (review 11-27b)
-                            if n in ('TaskStop', 'CronDelete', 'SendMessage'):
-                                if not isinstance(r, dict) and _REFUSED.search((text or str(r or ''))[:300]): continue
-                                if n == 'TaskStop': drop(str(inp.get('task_id') or inp.get('shell_id')), by_name=True)
-                                elif n == 'CronDelete': drop(str(inp.get('id')))
-                                else: resume(str(inp.get('to')), ts)
-                                continue
-                            jid, kind, out, fg = _launch(n, inp, r, text)
-                            if fg:   # foreground agent: finished, can be resumed with SendMessage
-                                done[fg] = {"kind": "agent", "id": fg, "ts": t0, "desc": _desc(n, inp), **({'name': inp['name']} if inp.get('name') else {})}
-                            if not jid or jid in ended: continue   # not launched, or its completion came first
-                            j = {"kind": kind, "id": jid, "ts": t0, "desc": _desc(n, inp)}
-                            if kind == 'cron': j['recurring'] = (r.get('recurring') if isinstance(r, dict) and 'recurring' in r
-                                                                 else inp.get('recurring', True) is not False)
-                            if kind == 'agent' and inp.get('name'): j['name'] = inp['name']
-                            if out: j['output'] = out
-                            live[jid] = j
+                            # structured result when present; Code Mode logs its inner calls the same way
+                            bk.result(pending.pop(b['tool_use_id']), b, d.get('toolUseResult'), ts)
         except Exception as e:
             ok = False; log('jobs_read_error', tp=tp, err=repr(e))
     now = time.time()
-    for k in [k for k, j in live.items() if j['kind'] == 'cron' and j.get('recurring') and j.get('ts') and now - j['ts'] > 7 * 86400]:
-        live.pop(k)
-    if len(done) > 200: book['done'] = dict(list(done.items())[-200:])
-    return book, ok
+    for k in [k for k, j in bk.live.items() if j['kind'] == 'cron' and j.get('recurring') and j.get('ts') and now - j['ts'] > 7 * 86400]:
+        bk.live.pop(k)
+    return {'live': bk.live, 'done': dict(list(bk.done.items())[-200:])}, ok
 
 def output_state(j):
     """(last write epoch, turn_ended) from the job's own output file, or (None, None). An agent's output is its
@@ -424,7 +453,7 @@ def output_state(j):
 
 def prune_finished(book, idle_h=6, paused_h=48):
     """Drop agents whose own output shows a finished last turn and no write for idle_h hours: a completion notice
-    the scan missed must not keep a job 'live' forever (review 11-27 #3). An agent reported as waiting on its own
+    the scan missed must not keep a job 'live' forever. An agent reported as waiting on its own
     background work gets paused_h instead: its children write elsewhere, so its quiet transcript proves less."""
     if not book: return book
     live = book.get('live') or {}
@@ -445,9 +474,9 @@ def terminal_jobs(pid=None, current_tp=None):
     book, ok = running_jobs(tps, s.get('book'), missing_ok=False)
     return live_jobs(prune_finished(book)), ok and s.get('book_ok', True)
 
-def clear_verdict(jobs, ok=True):
-    """Safe to /clear? Live-tested 11-26: background shells, agents and session crons all survive /clear and report
-    in the new session, so live work never blocks; it is listed so the next session knows it. None = cannot tell."""
+def clear_verdict(ok=True):
+    """Safe to /clear? Background shells, agents and session crons survive /clear and report in the new session, so
+    live work never blocks; it is listed so the next session knows about it. None = cannot tell."""
     return None if not ok else True
 
 def format_job(j):

@@ -1,0 +1,206 @@
+"""Automatic /clear and continue (X11 + xdotool). auto-clear.py is the hook entry point; this module holds the logic.
+
+Stop hook: if this terminal has an unloaded handover written during this session, start a detached typer.
+Clear typer (auto-clear.py --type PID TRANSCRIPT [OFFSET]): once Claude has stopped writing, sets a unique tab
+title, finds that window, focuses it, types /clear + Enter and gives focus back.
+Continue typer (auto-clear.py --continue PID PENDING [SID], started by the /clear loader): types "continue" + Enter
+so the handover loads by itself; only when a real handover was written (an unplanned /clear with no handover waits
+for the user).
+Before every key it makes a best-effort focus check: the focused window is the one found for this tab and shows this
+tab's title. If focus moves mid-typing it deletes what it typed and retries. It does not watch the keyboard or mouse.
+It skips only if a new turn already started, the handover is gone, Claude exited, or it was switched off, and gives
+up after 10 minutes.
+On: touch ~/.claude/hooks/state/auto-clear-on. Off (wins): auto-clear-off. Log: ~/.claude/hooks/state/handover.log"""
+import fcntl, json, os, re, subprocess, sys, time
+from datetime import datetime
+from claude_pid import H, claude_pid, handover_path, handover_usable, load_state, log
+
+OFF, ON = H('hooks', 'state', 'auto-clear-off'), H('hooks', 'state', 'auto-clear-on')
+ENTRY = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'auto-clear.py')
+CLAUDE_IDLE, GIVE_UP = 2, 600
+XDOTOOL = os.environ.get('TAGTEAM_XDOTOOL') or 'xdotool'      # tests point this at a fake X backend
+CLEAR_KEYS = ('slash', 'c', 'l', 'e', 'a', 'r')
+CONTINUE_KEYS = tuple('continue')
+
+
+def xdo(*a):
+    """stdout ('' on success with no output), or None when the call failed."""
+    try:
+        r = subprocess.run([XDOTOOL, *a], capture_output=True, text=True, timeout=10, env={**os.environ, 'DISPLAY': os.environ.get('DISPLAY') or ':0'})
+    except (OSError, subprocess.TimeoutExpired): return None
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+def spawn(*args):
+    """Start a detached typer: auto-clear.py with these arguments."""
+    subprocess.Popen([sys.executable, ENTRY, *args], start_new_session=True,
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def typing_lock():
+    """One typer at a time across all terminals, so two typers never fight over focus."""
+    f = open(H('hooks', 'state', 'auto-clear-typing.lock'), 'w')
+    try: fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB); return f
+    except OSError: f.close(); return None
+
+
+def handover_fresh(pid, tp):
+    """An unloaded handover the /clear loader will accept: the same rule it uses (handover_usable), with this
+    session's start as the cut-off, so a clear is never typed for a handover the loader would ignore."""
+    since = load_state(pid).get('since')
+    if not since:
+        try: since = session_start(tp) - 1
+        except OSError: return False
+    return handover_usable(handover_path(pid), pid, since)
+
+
+def session_start(tp):
+    """Time of the first timestamped entry in the transcript (file ctime changes on every append, so not that)."""
+    with open(tp, errors='replace') as f:
+        for _, line in zip(range(50), f):
+            m = re.search(r'"timestamp":\s*"([0-9T:.\-]+)Z?"', line)
+            if m: return datetime.fromisoformat(m.group(1)[:19] + '+00:00').timestamp()
+    raise OSError('no timestamp in transcript')
+
+
+def tty_of(pid):
+    try:
+        t = os.readlink(f'/proc/{pid}/fd/0')
+        return t if t.startswith('/dev/pts/') else None
+    except OSError: return None
+
+
+def new_turn_since(tp, offset):
+    """True if anything that starts or feeds a turn was written after `offset` (a prompt, a queued message,
+    a tool call: a dialog only appears inside a turn)."""
+    try:
+        with open(tp, 'rb') as f: f.seek(offset); new = f.read()
+    except OSError: return True
+    return any(k in new for k in (b'"type":"user"', b'"type": "user"', b'queue-operation', b'queued_command', b'"tool_use"'))
+
+
+def type_now(title, tty, seq, quiet, left=0):
+    """One attempt under the typing lock: ('typed' | 'retry', characters of ours left in the input box).
+    Before each key: the active window is still ours and still shows this terminal's tab (title), and quiet() holds.
+    xdotool cannot bind keys to a window, so these checks are what keeps keys out of other windows; they are separate
+    calls, so this is a best-effort check, not a guarantee. A retry first deletes what an interrupted attempt left
+    (BackSpace x left); if that fails, it stops and retries later rather than type on top of the leftovers."""
+    def ours(w):
+        return xdo('getactivewindow') == w and xdo('getactivewindow', 'getwindowname') == title and quiet()
+    with open(tty, 'w') as t: t.write(f'\033]0;{title}\007'); t.flush()        # invisible: tab title only
+    time.sleep(0.3)
+    wins = (xdo('search', '--name', f'^{title}$') or '').split()
+    if len(wins) != 1: return 'retry', left                                    # tab not showing yet
+    w, prev = wins[0], xdo('getactivewindow')
+    def back():
+        if prev and prev != w: xdo('windowactivate', prev)
+        with open(tty, 'w') as t: t.write('\033]0;\007'); t.flush()           # drop the temporary tab title
+    if xdo('windowactivate', '--sync', w) is None: back(); return 'retry', left
+    time.sleep(0.1)
+    while left:
+        if not ours(w) or xdo('key', 'BackSpace') is None: back(); return 'retry', left
+        left -= 1
+    for k in seq:
+        if not ours(w): back(); return 'retry', left
+        if xdo('key', k) is None: back(); return 'retry', left
+        left += 1
+        time.sleep(0.01)
+    if not ours(w): back(); return 'retry', left
+    if xdo('key', 'Return') is None: back(); return 'retry', left
+    time.sleep(0.2); back()
+    return 'typed', 0
+
+
+def type_clear(pid, tp, offset=None):
+    """Types /clear as soon as Claude has stopped writing. Keyboard and mouse use do not stop it (a stray key costs
+    a retype at most). Skips when a new turn already started (clearing would cut it off), the handover is gone,
+    Claude exited, or auto-clear was switched off. A focus change mid-typing is retried."""
+    start, why = time.time(), ''
+    if offset is None:
+        try: offset = os.path.getsize(tp)
+        except OSError: offset = 0
+    title, left = f'tagteam-clear-{pid}', 0
+    while time.time() - start < GIVE_UP:
+        time.sleep(1)
+        if os.path.exists(OFF): why = 'switched off'; break
+        if not os.path.exists(f'/proc/{pid}'): why = 'claude exited'; break
+        if not os.path.exists(ON): why = 'auto-clear is off'; break
+        if not handover_fresh(pid, tp): why = 'handover gone (cleared or loaded already)'; break
+        if new_turn_since(tp, offset): why = 'a new turn started after Claude stopped'; break
+        try:
+            if time.time() - os.path.getmtime(tp) < CLAUDE_IDLE: continue        # Claude still writing
+        except OSError: why = 'transcript gone'; break
+        tty = tty_of(pid)
+        if not tty: why = 'no terminal for claude'; break
+        lk = typing_lock()
+        if not lk: continue                                                        # another terminal is typing: wait
+        try: r, left = type_now(title, tty, CLEAR_KEYS, lambda: not new_turn_since(tp, offset), left)
+        finally: lk.close()
+        if r != 'typed': continue                                                  # tab not showing / focus moved: retry
+        log('auto_clear_typed', target=pid)
+        try: os.remove(H('hooks', 'state', f'auto-clear-{pid}'))                  # allow the next handover to arm
+        except OSError: pass
+        return 0
+    log('auto_clear_gave_up', target=pid, why=why or 'timed out after 10 min')
+    try: os.remove(H('hooks', 'state', f'auto-clear-{pid}'))   # let the next Stop arm again
+    except OSError: pass
+    return 1
+
+
+def type_continue(pid, pending, sid=''):
+    """After /clear: type "continue" right away so the parked handover loads. Stops only when it was delivered some
+    other way (the user typed first: pending renamed to .loaded) or auto-clear was switched off."""
+    start, why, left = time.time(), '', 0
+    title = f'tagteam-continue-{pid}'
+    while time.time() - start < GIVE_UP:
+        time.sleep(0.5)
+        if os.path.exists(OFF): why = 'switched off'; break
+        if not os.path.exists(ON): why = 'auto-clear is off'; break
+        if not os.path.exists(f'/proc/{pid}'): why = 'claude exited'; break
+        if not os.path.isfile(pending): return 0                                   # delivered already: nothing to do
+        tty = tty_of(pid)
+        if not tty: why = 'no terminal for claude'; break
+        lk = typing_lock()
+        if not lk: continue
+        try: r, left = type_now(title, tty, CONTINUE_KEYS, lambda: os.path.isfile(pending), left)
+        finally: lk.close()
+        if r != 'typed': continue
+        log('auto_continue_typed', target=pid, sid=sid); return 0
+    log('auto_continue_gave_up', target=pid, sid=sid, why=why or 'timed out after 10 min')
+    return 1
+
+
+def arm_continue(pid, pending, sid=''):
+    """Called by the /clear loader after it parked a real handover. True when a typer was started."""
+    if os.path.exists(OFF) or not os.path.exists(ON) or not os.path.isfile(pending): return False
+    spawn('--continue', str(pid), pending, sid)
+    log('auto_continue_armed', target=pid, sid=sid); return True
+
+
+def stop_hook():
+    if os.path.exists(OFF) or not os.path.exists(ON): return 0
+    try: d = json.load(sys.stdin)
+    except ValueError: return 0
+    pid, tp = claude_pid(), d.get('transcript_path') or ''
+    if not pid or not tp or not handover_fresh(pid, tp): return 0
+    lock = H('hooks', 'state', f'auto-clear-{pid}')
+    try:
+        if time.time() - os.path.getmtime(lock) >= GIVE_UP: os.remove(lock)        # stale marker from a dead typer
+    except OSError: pass
+    try: os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))      # atomic: one typer per terminal
+    except FileExistsError: return 0                                               # a typer is already waiting
+    try: off = os.path.getsize(tp)
+    except OSError: off = 0
+    spawn('--type', str(pid), tp, str(off))
+    log('auto_clear_armed', target=pid)
+    print(json.dumps({"systemMessage": "TaGTeam: handover saved; /clear and continue will be typed here in a moment. "
+                                       "Stop it: touch " + OFF}))
+    return 0
+
+
+def main(argv):
+    if argv[:1] == ['--continue']:                       # --continue PID PENDING [SID]
+        return type_continue(int(argv[1]), argv[2], argv[3] if len(argv) > 3 else '')
+    if argv[:1] == ['--type']:                           # --type PID TRANSCRIPT [OFFSET]
+        return type_clear(int(argv[1]), argv[2], int(argv[3]) if len(argv) > 3 else None)
+    return stop_hook()                                   # no arguments: the Stop hook

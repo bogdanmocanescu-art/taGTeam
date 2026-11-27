@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """PostToolUse(*). Main session: past 100k tokens (then every +50k) write a handover, suggest /clear to the user.
-Subagent: no budget stop (study 2026-11-26: a 100k stop cut 8 of 13 agents short, one reported it as the model
-limit). Only near its real window (80%) it is told to save a progress note and carry on. Never blocks."""
+Subagent: no budget stop (a fixed 100k stop cut most agents short, and some reported it as the model's limit).
+Only near its real window (80%) it is told to save a progress note and carry on. Never blocks."""
 import fcntl, json, os, sys, hashlib
 os.umask(0o077)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -30,14 +30,14 @@ try:
         try: mm = json.loads(line)['message']; u = mm['usage']
         except Exception: continue
         c = u.get('input_tokens',0) + u.get('cache_creation_input_tokens',0) + u.get('cache_read_input_tokens',0)
-        if not c or mm.get('model') == '<synthetic>': continue    # synthetic/zero-usage entries: keep looking back (review 11-27 #15)
+        if not c or mm.get('model') == '<synthetic>': continue    # synthetic/zero-usage entries: keep looking back
         ctx, model = c, mm.get('model') or ''; break
     first, step = (int(window(model, ctx) * 0.8), 50_000) if aid else (FIRST, STEP)
     if ctx < first: sys.exit(0)
     bucket = (ctx - first) // step
     st = os.path.expanduser('~/.claude/hooks/state/ctx-' + hashlib.sha1(f'{sid}:{aid}'.encode()).hexdigest()[:16])
     os.makedirs(os.path.dirname(st), exist_ok=True)
-    with open(st, 'a+') as f:                       # locked read-compare-write: parallel tool hooks nudge once (review 11-27b)
+    with open(st, 'a+') as f:                       # locked read-compare-write: parallel tool hooks nudge once
         fcntl.flock(f, fcntl.LOCK_EX); f.seek(0)
         try: last = int(f.read().strip() or -1)
         except ValueError: last = -1
@@ -60,8 +60,8 @@ try:
            f"after /clear it loads with their next message (they type 'continue' or anything). Prefer handing new work to a fresh subagent over continuing here.")
     if not aid:
         try:
-            jobs, ok = terminal_jobs(current_tp=tp); safe = clear_verdict(jobs, ok)
-            if jobs: msg += (" In the handover, list this live background work with its IDs (it survives /clear and "
+            jobs, ok = terminal_jobs(current_tp=tp); safe = clear_verdict(ok)
+            if jobs: msg += (" In the handover, list this background work with its IDs (it survives /clear and "
                              "reports in the new session): " + "; ".join(format_job(j) for j in jobs) + ".")
             if safe is None: msg += (f" Background work could not be checked: run {SAFE} before "
                                        "telling the user /clear is safe.")
