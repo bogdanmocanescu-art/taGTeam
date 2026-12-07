@@ -45,7 +45,7 @@ prefer to wire them by hand.
 | Hook | Event | Job |
 |---|---|---|
 | `context-nudge.py` | PostToolUse | Past 100k tokens (then every +50k) asks Claude to write the handover to `~/.claude/handovers/pid-<PID>.md` and tell you `/clear` is safe. In subagents it only asks for a progress note near the real window limit. Never blocks. |
-| `handover-load.py` | SessionStart (clear) | Builds the handover for the new session: the handover file, the newer transcript tail, and the background work last seen at `/clear`. Parks it until your first message. |
+| `handover-load.py` | SessionStart (clear) | Builds the handover for the new session: the handover file, the newer transcript tail, and the background work last seen at `/clear`. Parks it until your first message. Gives the new session the old one's name (your `/rename` name, else its auto title). |
 | `handover-inject.py` | UserPromptSubmit | Delivers the parked handover with your first message after `/clear`. This is the only delivery path. |
 | `auto-clear.py` | Stop | Optional. If a handover was written this session, types `/clear`, then `continue`, after a best-effort check that this terminal has focus. |
 | `read-guard.py` | PreToolUse (Read) | Refuses the first whole-file read of a file over 400 lines or 400 KB in the main session. A second try passes. |

@@ -2,10 +2,40 @@
 Sources, in order: this terminal's pid-<PID>.md (written in the session being cleared, < 24h); a pending file the
 previous session never delivered (double /clear); the previous transcript's tail (appended if there was work after
 the handover, alone if none was written). Then the background work, always last and never truncated."""
-import glob, os, time
+import glob, json, os, time
 from claude_pid import (read, load_state, live_jobs, format_job, handover_path, handover_usable, pending_path, proc_start,
                         transcript_tail, log, redact, expire_copies)
 CAP = 16000
+TITLE_HOPS = 5          # sessions back to look for a name, so a double /clear (an empty session between) keeps it
+
+def titles_in(tp):
+    """(custom title, AI title) last set in a transcript. Custom title: None = never set, '' = cleared by the user."""
+    c, a = None, ''
+    try:
+        with open(tp, 'rb') as f:
+            for line in f:
+                if b'-title"' not in line: continue
+                try: d = json.loads(line)
+                except ValueError: continue
+                if not isinstance(d, dict): continue
+                if d.get('type') == 'custom-title': c = d.get('customTitle') or ''
+                elif d.get('type') == 'ai-title': a = d.get('aiTitle') or a
+    except (OSError, TypeError): pass
+    return c, a
+
+def carried_title(pid):
+    """The name for the session /clear just started in this terminal (caller has recorded the session): the newest
+    /rename name in the sessions before it, else the previous session's auto title. '' when there is none."""
+    s = load_state(pid); prev = s.get('prev') or {}
+    if not prev.get('tp'): return ''
+    d = os.path.dirname(prev['tp'])
+    paths = [prev['tp']] + [os.path.join(d, f'{x}.jsonl') for x in reversed(s.get('past') or []) if x != prev.get('sid')]
+    ai = ''
+    for p in paths[:TITLE_HOPS]:
+        c, a = titles_in(p)
+        ai = ai or a
+        if c is not None: return (c or ai)[:200]
+    return ai[:200]
 
 def clip(t, full, cap=CAP):
     return t if len(t) <= cap else (t[:cap // 2] + f'\n\n[... middle cut; read the full handover: {full} ...]\n\n' + t[-cap // 2:])

@@ -791,6 +791,45 @@ class HandoverTest(unittest.TestCase):
         log = read(os.path.join(h, '.claude/hooks/state/handover.log'))
         assert 'auto_continue_armed' not in log, log
 
+    def test_59_clear_keeps_the_session_name(self):
+        """/clear keeps the session name: the /rename name, else the auto title; a double /clear keeps it too."""
+        h = self.h
+        def title(out): return ((out or {}).get('hookSpecificOutput') or {}).get('sessionTitle')
+        def named(name, msgs, *titles):
+            tp = transcript(h, name, msgs)
+            with open(tp, 'a') as f:
+                for kind, t in titles:
+                    key = 'customTitle' if kind == 'custom-title' else 'aiTitle'
+                    f.write(json.dumps({"type": kind, key: t, "sessionId": name[:-6]}) + '\n')
+            return tp
+        tp = named('A.jsonl', [('user', 'u', -100), ('assistant', 'the -title" text is not a title', -90)],
+                   ('ai-title', 'Auto name'), ('custom-title', 'old name'), ('custom-title', 'billing fix continue here'))
+        run('handover-inject.py', {"session_id": "A", "transcript_path": tp}, h, 131)
+        handover(h, 131, '# Handover: X')
+        m = run('handover-load.py', {"session_id": "B", "transcript_path": os.path.join(h, 'B.jsonl')}, h, 131)
+        assert title(m) == 'billing fix continue here' and m['hookSpecificOutput']['hookEventName'] == 'SessionStart', m
+        assert 'Handover ready' in m['systemMessage'], m
+        m = run('handover-load.py', {"session_id": "C", "transcript_path": os.path.join(h, 'C.jsonl')}, h, 131)
+        assert title(m) == 'billing fix continue here', m                 # B never wrote a transcript: the name comes from A
+        # no /rename: the auto title; nothing to hand over: still named
+        tp = named('D.jsonl', [], ('ai-title', 'Dashboard review'))
+        run('handover-inject.py', {"session_id": "D", "transcript_path": tp}, h, 132)
+        m = run('handover-load.py', {"session_id": "E"}, h, 132)
+        assert title(m) == 'Dashboard review' and 'systemMessage' not in m, m
+        # a name the user cleared is not brought back from an older session
+        tp = named('F.jsonl', [('user', 'u', -100)], ('custom-title', 'older'))
+        run('handover-inject.py', {"session_id": "F", "transcript_path": tp}, h, 133)
+        run('handover-load.py', {"session_id": "G", "transcript_path": named('G.jsonl', [('user', 'u', -50)],
+            ('custom-title', ''), ('ai-title', 'Fresh topic'))}, h, 133)
+        run('handover-inject.py', {"session_id": "G", "transcript_path": os.path.join(h, 'G.jsonl')}, h, 133)
+        m = run('handover-load.py', {"session_id": "H"}, h, 133)
+        assert title(m) == 'Fresh topic', m
+        # no name anywhere: nothing set
+        tp = transcript(h, 'I.jsonl', [('user', 'u', -100)])
+        run('handover-inject.py', {"session_id": "I", "transcript_path": tp}, h, 134)
+        assert title(run('handover-load.py', {"session_id": "J"}, h, 134)) is None
+        assert 'title_carried' in read(os.path.join(h, '.claude/hooks/state/handover.log'))
+
     def test_58_state_not_saved_leaves_the_handover_for_a_retry(self):
         """The terminal state cannot be saved: nothing is built from stale state and the handwritten source stays."""
         h = self.h
