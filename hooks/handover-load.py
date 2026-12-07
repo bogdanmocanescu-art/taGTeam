@@ -3,11 +3,12 @@
 pending-<PID>-<start>-<sid>.md (see handover.py). handover-inject.py delivers it with the first prompt: that is the
 only delivery path, so a handover is never delivered twice or raced by a second path.
 If this hook dies or times out, the clear marker it writes first makes the first prompt build the handover instead.
-It also gives the new session the previous session's name (the /rename name, else its auto title), so /clear keeps it."""
+It also parks the previous session's name (the /rename name, else its auto title) for the first prompt to apply,
+so /clear keeps it."""
 import json, os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from claude_pid import claude_pid, proc_start, terminal_lock, record_session, load_state, pending_path, clear_marker, log
-from handover import park, carried_title
+from handover import park, park_title
 
 
 def main(d, out):
@@ -19,12 +20,7 @@ def main(d, out):
     with terminal_lock(pid) as got:
         if not got: log('load_lock_timeout', sid=sid); return
         if not record_session(sid, d.get('transcript_path')): return
-        try:
-            title = carried_title(pid)
-            if title:
-                out['json']['hookSpecificOutput'] = {"hookEventName": "SessionStart", "sessionTitle": title}
-                log('title_carried', sid=sid, chars=len(title))
-        except Exception as e: log('title_error', sid=sid, err=repr(e))
+        park_title(pid, sid)
         text, src, hw = park(pid, sid)
     if not text:
         log('load_nothing', sid=sid); return
@@ -48,4 +44,4 @@ if __name__ == '__main__':
     out = {'sid': '', 'json': {}}
     try: main(json.load(sys.stdin), out)
     except Exception as e: log('load_error', sid=out['sid'], err=repr(e))
-    if out['json']: print(json.dumps(out['json']))      # the title is still given when building the handover failed
+    if out['json']: print(json.dumps(out['json']))

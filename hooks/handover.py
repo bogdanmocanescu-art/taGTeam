@@ -4,7 +4,7 @@ previous session never delivered (double /clear); the previous transcript's tail
 the handover, alone if none was written). Then the background work, always last and never truncated."""
 import glob, json, os, time
 from claude_pid import (read, load_state, live_jobs, format_job, handover_path, handover_usable, pending_path, proc_start,
-                        transcript_tail, log, redact, expire_copies)
+                        transcript_tail, log, redact, expire_copies, title_file)
 CAP = 16000
 TITLE_HOPS = 5          # sessions back to look for a name, so a double /clear (an empty session between) keeps it
 
@@ -36,6 +36,15 @@ def carried_title(pid):
         ai = ai or a
         if c is not None: return (c or ai)[:200]
     return ai[:200]
+
+def park_title(pid, sid):
+    """Park the carried name for this session (see claude_pid.title_file). Never raises."""
+    try:
+        t = carried_title(pid)
+        if not t: return
+        with open(title_file(pid, sid), 'w') as f: f.write(t)
+        log('title_parked', sid=sid, chars=len(t))
+    except Exception as e: log('title_error', sid=sid, err=repr(e))
 
 def clip(t, full, cap=CAP):
     return t if len(t) <= cap else (t[:cap // 2] + f'\n\n[... middle cut; read the full handover: {full} ...]\n\n' + t[-cap // 2:])

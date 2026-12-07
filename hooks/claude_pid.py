@@ -10,7 +10,7 @@ H = lambda *p: os.path.join(os.path.expanduser('~/.claude'), *p)
 os.umask(0o077)   # handovers and state hold prompts and paths: owner-only
 
 # Files TaGTeam owns. The state folder is shared with other hooks, so only these names are ever tightened.
-OWNED = re.compile(r'^(?:pid-\d+\.md|pending-\d+-|clear-\d+-|lock-\d+$|session-pid-\d+\.json|auto-clear-(?:on|off|\d+|typing\.lock)$'
+OWNED = re.compile(r'^(?:pid-\d+\.md|pending-\d+-|clear-\d+-|title-\d+-|lock-\d+$|session-pid-\d+\.json|auto-clear-(?:on|off|\d+|typing\.lock)$'
                    r'|ctx-[0-9a-f]{16}$|read-guard-[0-9a-f]{16}$|handover\.log|tagteam-savings)')
 
 def private(*dirs, files=True):
@@ -30,12 +30,13 @@ def private(*dirs, files=True):
         except OSError: pass
 
 def expire_copies(days=7):
-    """Delivered handover copies (.loaded-*) and clear markers are kept a week, then deleted. Then sweep(): files of
+    """Delivered handover copies (.loaded-*), clear markers and unused title files are kept a week, then deleted. Then sweep(): files of
     closed terminals and old sessions."""
     private(H('hooks', 'state'))
     cut = time.time() - days * 86400
     for f in (glob.glob(H('handovers', '*.md.loaded-*'))
-              + glob.glob(H('handovers', '*.md.none')) + glob.glob(H('hooks', 'state', 'clear-*'))):
+              + glob.glob(H('handovers', '*.md.none')) + glob.glob(H('hooks', 'state', 'clear-*'))
+              + glob.glob(H('hooks', 'state', 'title-*'))):
         try:
             if os.path.getmtime(f) < cut: os.remove(f)
         except OSError: pass
@@ -145,6 +146,11 @@ def clear_marker(pid, sid):
     """Written by the /clear loader before anything else: this session was started by /clear in this terminal, so the
     first prompt must deliver (or build) its handover. A /resume or fresh start never has one."""
     return H('hooks', 'state', f'clear-{pid}-{int(proc_start(pid) or 0)}-{sid}')
+
+def title_file(pid, sid):
+    """The name /clear carries to this session, parked by the loader. The first prompt applies it: Claude Code saves a
+    sessionTitle given by a UserPromptSubmit hook, but only holds one given at SessionStart in memory."""
+    return H('hooks', 'state', f'title-{pid}-{int(proc_start(pid) or 0)}-{sid}')
 
 MAX_AGE = 24 * 3600
 def handover_usable(p, pid, since=0.0):
