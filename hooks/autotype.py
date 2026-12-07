@@ -15,14 +15,14 @@ tab's title. If focus moves mid-typing it deletes what it typed and retries. It 
 It skips only if a new turn already started, the handover is gone, Claude exited, or it was switched off, and gives
 up after 10 minutes.
 On: touch ~/.claude/hooks/state/auto-clear-on. Off (wins): auto-clear-off. Log: ~/.claude/hooks/state/handover.log"""
-import fcntl, json, os, re, subprocess, sys, time
+import fcntl, hashlib, json, os, re, subprocess, sys, time
 from datetime import datetime
 from claude_pid import (H, CARRIED, HARNESS_PROMPT, claude_pid, handover_path, handover_usable, load_state, log,
                         transcript_tail)
 
 OFF, ON = H('hooks', 'state', 'auto-clear-off'), H('hooks', 'state', 'auto-clear-on')
 ENTRY = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'auto-clear.py')
-CLAUDE_IDLE, GIVE_UP = 2, 600
+CLAUDE_IDLE, WIPE_IDLE, GIVE_UP = 2, 0.5, 600
 XDOTOOL = os.environ.get('TAGTEAM_XDOTOOL') or 'xdotool'      # tests point this at a fake X backend
 CLEAR_KEYS = ('slash', 'c', 'l', 'e', 'a', 'r')
 CONTINUE_KEYS = tuple('continue')
@@ -146,19 +146,22 @@ def type_clear(pid, tp, offset=None, wipe=False):
     a retype at most). Skips when a new turn already started (clearing would cut it off), the handover is gone,
     Claude exited, or auto-clear was switched off. A focus change mid-typing is retried."""
     start, why = time.time(), ''
+    tick = 0.25 if wipe else 1
     if offset is None:
         try: offset = os.path.getsize(tp)
         except OSError: offset = 0
     title, left, pre = f'tagteam-clear-{pid}', 0, (['ctrl+c'] if wipe else [])
     while time.time() - start < GIVE_UP:
-        time.sleep(1)
+        time.sleep(tick)
         if os.path.exists(OFF): why = 'switched off'; break
         if not os.path.exists(f'/proc/{pid}'): why = 'claude exited'; break
         if not os.path.exists(ON): why = 'auto-clear is off'; break
         if not handover_fresh(pid, tp): why = 'handover gone (cleared or loaded already)'; break
         if new_turn_since(tp, offset): why = 'a new turn started after Claude stopped'; break
         try:
-            if time.time() - os.path.getmtime(tp) < CLAUDE_IDLE: continue        # Claude still writing
+            if wipe:     # nothing runs after a held-back message: wait only until Claude Code has logged the hold
+                if os.path.getsize(tp) <= offset or time.time() - os.path.getmtime(tp) < WIPE_IDLE: continue
+            elif time.time() - os.path.getmtime(tp) < CLAUDE_IDLE: continue    # Claude still writing
         except OSError: why = 'transcript gone'; break
         tty = tty_of(pid)
         if not tty: why = 'no terminal for claude'; break
@@ -207,6 +210,10 @@ def arm_continue(pid, pending, sid=''):
     log('auto_continue_armed', target=pid, sid=sid); return True
 
 
+HELD = ("TaGTeam: your message is saved in the handover. No need to send it again: this window clears itself in a "
+        "second and the new session acts on it.")
+
+
 def marker(pid): return H('hooks', 'state', f'auto-clear-{pid}')
 
 
@@ -221,9 +228,12 @@ def read_marker(pid):
     except (OSError, ValueError): return {}
 
 
-def write_marker(pid, sid, state):
+def digest(text): return hashlib.sha1(text.encode()).hexdigest()[:16]
+
+
+def write_marker(pid, sid, state, last=''):
     tmp = marker(pid) + '.tmp'
-    with open(tmp, 'w') as f: json.dump({'sid': sid, 'state': state}, f)
+    with open(tmp, 'w') as f: json.dump({'sid': sid, 'state': state, **({'last': last} if last else {})}, f)
     os.replace(tmp, marker(pid))
 
 
@@ -255,25 +265,33 @@ def carry(pid, tp, prompt):
 def prompt_hook(d):
     """The first typed message after the Stop hook started waiting: carry it in the handover, hold it back from this
     session (Claude Code puts it back in the input box) and start the clear typer, which empties the box first.
-    Slash commands and harness messages pass through and the wait goes on."""
+    A message sent again while the typer works (the held one comes back in the input box, and Enter sends it again)
+    is held back too; a different one is added to the carried message. Slash commands and harness messages pass
+    through and the wait goes on."""
     pid, tp, sid = claude_pid(), d.get('transcript_path') or '', d.get('session_id') or ''
     prompt = (d.get('prompt') or '').strip()
     if not pid or not tp or not prompt: return 0
     m = read_marker(pid)
-    if m.get('sid') != sid or m.get('state') != 'waiting': return 0
+    if m.get('sid') != sid or m.get('state') not in ('waiting', 'typing'): return 0
     if prompt.startswith('/') or HARNESS_PROMPT.match(prompt): return 0
+    if m['state'] == 'typing':
+        if digest(prompt) != m.get('last'):
+            with open(handover_path(pid), 'a') as f: f.write('\n' + prompt + '\n')
+            write_marker(pid, sid, 'typing', digest(prompt))
+        log('auto_clear_held_again', target=pid, sid=sid, chars=len(prompt))
+        print(json.dumps({"decision": "block", "reason": HELD}))
+        return 0
     if not handover_fresh(pid, tp):                                                # loaded or gone: nothing to carry
         try: os.remove(marker(pid))
         except OSError: pass
         return 0
     carry(pid, tp, prompt)
-    write_marker(pid, sid, 'typing')
+    write_marker(pid, sid, 'typing', digest(prompt))
     try: off = os.path.getsize(tp)
     except OSError: off = 0
     spawn('--type', str(pid), tp, str(off), '--wipe')
     log('auto_clear_carried', target=pid, sid=sid, chars=len(prompt))
-    print(json.dumps({"decision": "block",
-                      "reason": "TaGTeam: your message is saved in the handover. Clearing now; the new session acts on it."}))
+    print(json.dumps({"decision": "block", "reason": HELD}))
     return 0
 
 

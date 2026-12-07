@@ -119,8 +119,13 @@ class AutoClearTest(unittest.TestCase):
         self.assertEqual(self.launched[0][:3], ('--type', '1', tp))
         self.assertEqual(self.launched[0][-1], '--wipe')
         self.assertEqual(ac.read_marker(1)['state'], 'typing')
-        self.assertEqual(self.prompt(tp, 'another message'), '', 'once only: later messages pass through')
-        self.assertEqual(len(self.launched), 1)
+        self.assertEqual(json.loads(self.prompt(tp, 'go with option 2'))['decision'], 'block', 'sent again: held too')
+        self.assertEqual(open(self.ho).read(), text, 'not carried twice')
+        self.assertEqual(json.loads(self.prompt(tp, 'and option 3'))['decision'], 'block')
+        self.assertTrue(open(self.ho).read().endswith('go with option 2\n\nand option 3\n'), 'a new one is added')
+        self.assertEqual(len(self.launched), 1, 'one typer')
+        os.remove(os.path.join(self.d, 'auto-clear-1'))                       # typer done or gave up
+        self.assertEqual(self.prompt(tp, 'later'), '', 'after the typer: messages pass through')
 
     def test_commands_harness_messages_and_other_sessions_pass_through(self):
         tp = self.waiting(); before = open(self.ho).read()
@@ -178,22 +183,35 @@ class AutoClearTest(unittest.TestCase):
             os.remove(self.ho)
             self.assertEqual(ac.type_clear(1, tp), 1, 'handover gone')
 
-    def attempt(self, fx, wipe=False):
+    def attempt(self, fx, wipe=False, logged=True):
         """Run the real clear typer against fx for a session that stopped a minute ago."""
         tp, tty = os.path.join(self.d, 'idle.jsonl'), os.path.join(self.d, 'tty')
         self.write(tty, '')
         now = time.time()
         self.write(tp, json.dumps({'timestamp': iso(now - 400)}) + '\n'
                    + json.dumps({"type": "user", "timestamp": iso(now - 300), "message": {"content": "do it"}}) + '\n')
+        offset = os.path.getsize(tp)
+        if wipe and logged:                                                    # Claude Code logs the held message
+            with open(tp, 'a') as f: f.write(json.dumps({"type": "system", "subtype": "informational", "content": "blocked"}) + '\n')
         os.utime(tp, (now - 60,) * 2)
         self.write(self.ho, 'x'); self.write(ac.ON, '')
         with mock.patch.object(ac, 'tty_of', lambda pid: tty), mock.patch.object(ac, 'xdo', fx), mock.patch('time.sleep'):
-            return ac.type_clear(1, tp, os.path.getsize(tp), wipe)
+            return ac.type_clear(1, tp, offset, wipe)
 
     def test_wipe_sends_ctrl_c_once_before_clear(self):
         fx = FakeX()
         self.assertEqual(self.attempt(fx, wipe=True), 0)
         self.assertEqual(fx.keys(), [('key', 'ctrl+c')] + KEYS)
+
+    def test_wipe_waits_until_claude_code_has_logged_the_hold(self):
+        fx = FakeX(); t = [0.0]
+        def clock(): t[0] += 1; return t[0]
+        seen = []
+        with mock.patch('time.time', clock), mock.patch.object(ac, 'log', lambda e, **k: seen.append(k.get('why'))), \
+                mock.patch.object(ac, 'handover_fresh', lambda pid, tp: True):
+            self.assertEqual(self.attempt(fx, wipe=True, logged=False), 1, 'the box may not be refilled yet: no key')
+        self.assertEqual(seen, ['timed out after 10 min'])
+        self.assertEqual(fx.keys(), [])
 
     def test_wipe_retry_never_sends_a_second_ctrl_c(self):
         fx = FakeX(lose_focus_after='ctrl+c')

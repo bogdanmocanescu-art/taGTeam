@@ -99,8 +99,10 @@ goes on.
 
 The typer sets a unique tab title for this terminal and, before every key, checks that the focused window is that
 terminal and shows that title. If focus moves away while it is typing, it deletes what it typed and tries again. It
-skips the clear if you have sent another message in the meantime, if the handover is gone or Claude has exited. It
-gives up after 10 minutes; your message then stays in the input box and in the handover.
+starts about half a second after your message is held back. Anything you send in that moment (the same message
+again, or another) is held back too, and a different message is added to the carried one. It skips the clear if the
+handover is gone or Claude has exited. It gives up after 10 minutes; your message then stays in the input box and in
+the handover, and later messages go to the old session as usual.
 
 The terminal must send Ctrl+C to the program (GNOME Terminal and most Linux terminals do; copy is Ctrl+Shift+C).
 
