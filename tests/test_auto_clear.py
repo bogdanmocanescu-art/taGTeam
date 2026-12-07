@@ -61,33 +61,93 @@ class AutoClearTest(unittest.TestCase):
     def write(self, path, text):
         with open(path, 'w') as f: f.write(text)
 
-    def stop(self, tp):
-        """Run the Stop hook; returns what it printed."""
-        with mock.patch('sys.stdin', io.StringIO(json.dumps({"transcript_path": tp}))), \
-                mock.patch('sys.stdout', new_callable=io.StringIO) as out:
-            ac.stop_hook()
+    def run_hook(self, d):
+        with mock.patch('sys.stdin', io.StringIO(json.dumps(d))), mock.patch('sys.stdout', new_callable=io.StringIO) as out:
+            ac.hook()
         return out.getvalue()
+
+    def stop(self, tp, sid='S1'):
+        """Run the Stop hook; returns what it printed."""
+        return self.run_hook({"hook_event_name": "Stop", "transcript_path": tp, "session_id": sid})
+
+    def prompt(self, tp, text, sid='S1'):
+        """Run the UserPromptSubmit hook; returns what it printed."""
+        return self.run_hook({"hook_event_name": "UserPromptSubmit", "transcript_path": tp, "session_id": sid, "prompt": text})
 
     def transcript(self):
         tp = os.path.join(self.d, 't.jsonl'); self.write(tp, json.dumps({'timestamp': iso(time.time())}) + '\n')
         return tp
 
     # ---- Stop hook gating ----
-    def test_stop_hook_arms_only_when_on_with_a_fresh_handover(self):
+    def test_stop_hook_waits_only_when_on_with_a_fresh_handover_and_types_nothing(self):
         tp = self.transcript()
         time.sleep(0.05); self.write(self.ho, 'x')
         self.assertEqual(self.stop(tp), '', 'off by default: not armed even with a fresh handover')
-        self.assertEqual(self.launched, [])
         os.remove(self.ho); self.write(ac.ON, '')
         self.assertEqual(self.stop(tp), '', 'no handover: not armed')
         time.sleep(0.05); self.write(self.ho, 'x')
-        self.assertIn('TaGTeam', self.stop(tp), 'fresh handover: armed')
-        self.assertEqual(len(self.launched), 1)
-        self.assertEqual(self.launched[0][0], '--type')
-        self.assertEqual(self.stop(tp), '', 'second Stop while the typer waits: not armed again')
+        self.assertIn('next message', self.stop(tp), 'fresh handover: waits for the user')
+        self.assertEqual(self.launched, [], 'nothing is typed while the user reads')
+        self.assertEqual(ac.read_marker(1), {'sid': 'S1', 'state': 'waiting'})
+        self.assertEqual(self.stop(tp), '', 'second Stop in the same session: already waiting')
+        self.assertIn('next message', self.stop(tp, sid='S2'), 'a marker from another session is replaced')
         os.remove(os.path.join(self.d, 'auto-clear-1')); self.write(ac.OFF, '')
         self.assertEqual(self.stop(tp), '', 'off switch: not armed')
+        self.assertEqual(self.launched, [])
+
+    def waiting(self):
+        """A session that wrote its handover, then showed a long answer after it; the Stop hook is waiting."""
+        tp = os.path.join(self.d, 'w.jsonl'); now = time.time()
+        self.write(self.ho, '# Handover: x\n'); os.utime(self.ho, (now - 100,) * 2)
+        self.write(tp, json.dumps({'timestamp': iso(now - 400)}) + '\n'
+                   + json.dumps({"type": "assistant", "timestamp": iso(now - 200), "message": {"content": [{"type": "text", "text": "before"}]}}) + '\n'
+                   + json.dumps({"type": "assistant", "timestamp": iso(now - 50), "message": {"content": [{"type": "text", "text": "LONG EXPLANATION"}]}}) + '\n')
+        self.write(ac.ON, '')
+        self.assertIn('next message', self.stop(tp))
+        return tp
+
+    def test_reply_is_carried_held_back_and_the_clear_typer_started(self):
+        tp = self.waiting()
+        out = json.loads(self.prompt(tp, '  go with option 2  '))
+        self.assertEqual(out['decision'], 'block', 'held back from the old session')
+        text = open(self.ho).read()
+        self.assertTrue(text.startswith('# Handover: x'), 'appended, not overwritten')
+        self.assertIn('[CLAUDE] LONG EXPLANATION', text, 'the answer the user read is carried')
+        self.assertNotIn('[CLAUDE] before', text, 'only messages after the handover was written')
+        self.assertTrue(text.endswith(ac.CARRIED + '\n\ngo with option 2\n'))
         self.assertEqual(len(self.launched), 1)
+        self.assertEqual(self.launched[0][:3], ('--type', '1', tp))
+        self.assertEqual(self.launched[0][-1], '--wipe')
+        self.assertEqual(ac.read_marker(1)['state'], 'typing')
+        self.assertEqual(self.prompt(tp, 'another message'), '', 'once only: later messages pass through')
+        self.assertEqual(len(self.launched), 1)
+
+    def test_commands_harness_messages_and_other_sessions_pass_through(self):
+        tp = self.waiting(); before = open(self.ho).read()
+        for text, sid in (('/rename x', 'S1'), ('<task-notification>done</task-notification>', 'S1'), ('', 'S1'), ('hi', 'S2')):
+            self.assertEqual(self.prompt(tp, text, sid), '', (text, sid))
+        self.assertEqual(open(self.ho).read(), before)
+        self.assertEqual(self.launched, [])
+        self.assertEqual(ac.read_marker(1)['state'], 'waiting', 'still waiting for a real message')
+        self.write(ac.OFF, '')
+        self.assertEqual(self.prompt(tp, 'hi'), '', 'off switch: passes through')
+
+    def test_reply_after_the_handover_was_loaded_passes_through(self):
+        tp = self.waiting(); os.remove(self.ho)
+        self.assertEqual(self.prompt(tp, 'hi'), '')
+        self.assertEqual(ac.read_marker(1), {}, 'marker dropped')
+
+    def test_stale_typing_marker_lets_the_next_stop_wait_again(self):
+        tp = self.waiting(); self.prompt(tp, 'hi')
+        m = os.path.join(self.d, 'auto-clear-1'); os.utime(m, (time.time() - ac.GIVE_UP - 120,) * 2)
+        self.assertEqual(ac.read_marker(1), {})
+        self.write(self.ho, 'y')
+        self.assertIn('next message', self.stop(tp))
+
+    def test_preamble_treats_the_carried_message_as_the_owner_prompt(self):
+        from claude_pid import handover_preamble
+        self.assertNotIn('own words', handover_preamble('# Handover: x'))
+        self.assertIn('own words', handover_preamble('# Handover: x\n\n' + ac.CARRIED + '\n\nhi'))
 
     def test_handover_older_than_the_transcript_does_not_arm(self):
         tp = self.transcript(); self.write(ac.ON, '')
@@ -118,7 +178,7 @@ class AutoClearTest(unittest.TestCase):
             os.remove(self.ho)
             self.assertEqual(ac.type_clear(1, tp), 1, 'handover gone')
 
-    def attempt(self, fx):
+    def attempt(self, fx, wipe=False):
         """Run the real clear typer against fx for a session that stopped a minute ago."""
         tp, tty = os.path.join(self.d, 'idle.jsonl'), os.path.join(self.d, 'tty')
         self.write(tty, '')
@@ -128,7 +188,18 @@ class AutoClearTest(unittest.TestCase):
         os.utime(tp, (now - 60,) * 2)
         self.write(self.ho, 'x'); self.write(ac.ON, '')
         with mock.patch.object(ac, 'tty_of', lambda pid: tty), mock.patch.object(ac, 'xdo', fx), mock.patch('time.sleep'):
-            return ac.type_clear(1, tp, os.path.getsize(tp))
+            return ac.type_clear(1, tp, os.path.getsize(tp), wipe)
+
+    def test_wipe_sends_ctrl_c_once_before_clear(self):
+        fx = FakeX()
+        self.assertEqual(self.attempt(fx, wipe=True), 0)
+        self.assertEqual(fx.keys(), [('key', 'ctrl+c')] + KEYS)
+
+    def test_wipe_retry_never_sends_a_second_ctrl_c(self):
+        fx = FakeX(lose_focus_after='ctrl+c')
+        self.assertEqual(self.attempt(fx, wipe=True), 0)
+        self.assertEqual(fx.keys().count(('key', 'ctrl+c')), 1, 'a second Ctrl+C on an empty box would exit Claude Code')
+        self.assertEqual(fx.keys()[-7:], KEYS)
 
     def test_clear_happy_path(self):
         fx = FakeX()
@@ -247,10 +318,11 @@ class AutoClearTest(unittest.TestCase):
 
     def test_cli_branches(self):
         with mock.patch.object(ac, 'type_continue', lambda *a: ('continue',) + a), \
-                mock.patch.object(ac, 'type_clear', lambda *a: ('clear',) + a), mock.patch.object(ac, 'stop_hook', lambda: 'stop'):
+                mock.patch.object(ac, 'type_clear', lambda *a: ('clear',) + a), mock.patch.object(ac, 'hook', lambda: 'stop'):
             self.assertEqual(ac.main(['--continue', '5', '/p', 'S']), ('continue', 5, '/p', 'S'))
-            self.assertEqual(ac.main(['--type', '5', '/t', '42']), ('clear', 5, '/t', 42))
-            self.assertEqual(ac.main(['--type', '5', '/t']), ('clear', 5, '/t', None))
+            self.assertEqual(ac.main(['--type', '5', '/t', '42']), ('clear', 5, '/t', 42, False))
+            self.assertEqual(ac.main(['--type', '5', '/t', '42', '--wipe']), ('clear', 5, '/t', 42, True))
+            self.assertEqual(ac.main(['--type', '5', '/t']), ('clear', 5, '/t', None, False))
             self.assertEqual(ac.main([]), 'stop')
 
 

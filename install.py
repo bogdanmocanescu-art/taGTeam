@@ -20,6 +20,7 @@ HOOKS = [('SessionStart', 'clear', 'handover-load.py', 60),
          ('UserPromptSubmit', None, 'handover-inject.py', 30),
          ('PostToolUse', '*', 'context-nudge.py', 10),
          ('Stop', None, 'auto-clear.py', 10),
+         ('UserPromptSubmit', None, 'auto-clear.py', 10),
          ('PreToolUse', 'Read', 'read-guard.py', 10)]
 OURS = {os.path.join(DEST, f) for _, _, f, _ in HOOKS}
 

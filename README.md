@@ -10,7 +10,8 @@ no memory of what you were doing. TaGTeam fixes that:
 2. You run `/clear`. The next session gets the handover with your first message, so you type `continue` and it
    carries on. It also gets the tail of the previous transcript and the background shells, agents and crons last
    seen running at `/clear` (rebuilt from the launch and completion records in the transcript, not a live status).
-3. Optional: auto-clear types `/clear` and `continue` for you once Claude stops (Linux, X11).
+3. Optional: auto-clear waits for your reply to Claude's last answer, adds it to the handover, then types `/clear`
+   and `continue` for you, so the new session acts on it (Linux, X11).
 
 Questions you have not answered yet carry over as a hold. The hold is an instruction delivered to Claude with the
 handover: the new session should put the questions to you before it does anything. Your first prompt can answer a
@@ -47,7 +48,7 @@ prefer to wire them by hand.
 | `context-nudge.py` | PostToolUse | Past 100k tokens (then every +50k) asks Claude to write the handover to `~/.claude/handovers/pid-<PID>.md` and tell you `/clear` is safe. In subagents it only asks for a progress note near the real window limit. Never blocks. |
 | `handover-load.py` | SessionStart (clear) | Builds the handover for the new session: the handover file, the newer transcript tail, and the background work last seen at `/clear`. Parks it until your first message. Gives the new session the old one's name (your `/rename` name, else its auto title). |
 | `handover-inject.py` | UserPromptSubmit | Delivers the parked handover with your first message after `/clear`. This is the only delivery path. |
-| `auto-clear.py` | Stop | Optional. If a handover was written this session, types `/clear`, then `continue`, after a best-effort check that this terminal has focus. |
+| `auto-clear.py` | Stop, UserPromptSubmit | Optional. If a handover was written this session, waits for your next message, adds it to the handover, then types `/clear` and `continue`, after a best-effort check that this terminal has focus. |
 | `read-guard.py` | PreToolUse (Read) | Refuses the first whole-file read of a file over 400 lines or 400 KB in the main session. A second try passes. |
 | `safe-to-clear.py` | manual | Lists the background work last seen in this terminal and says whether `/clear` is safe (exit 0 = safe, 3 = cannot tell). |
 | `tagteam-savings.py` | manual | Builds a local report of tokens not re-sent thanks to each `/clear`. |
@@ -87,11 +88,21 @@ Turn it on with `--auto-clear` or `touch ~/.claude/hooks/state/auto-clear-on`. T
 `touch ~/.claude/hooks/state/auto-clear-off`. Off always wins: to turn it back on after that, delete
 `auto-clear-off` or run `python3 install.py --auto-clear` again.
 
-When Claude stops after writing a handover, a detached typer waits until the session is idle. It sets a unique tab
-title for this terminal and, before every key, checks that the focused window is that terminal and shows that
-title. Then it types `/clear` and Enter. After the clear it types `continue` so the handover loads. If focus moves
-away while it is typing, it deletes what it typed and tries again. It skips the clear if you have already sent a
-new message, if the handover is gone or Claude has exited. It gives up after 10 minutes.
+When Claude stops after writing a handover, nothing is typed: you read the last answer at your own pace. Your next
+message is the trigger. It is added to the end of the handover, together with the answers Claude gave after writing
+it (what you just read), and held back from the old session, which shows it as blocked by a hook. Claude Code puts a
+held-back message back in the input box, so the typer first presses Ctrl+C once to empty the box (never twice: a
+second Ctrl+C on an empty box exits Claude Code). Then it types `/clear` and Enter, and after the clear `continue`, so
+the handover loads. The new session is told that the carried message is your own words, so it can answer the
+handover's open questions and give the go. Slash commands do not trigger it; they run in the old session and the wait
+goes on.
+
+The typer sets a unique tab title for this terminal and, before every key, checks that the focused window is that
+terminal and shows that title. If focus moves away while it is typing, it deletes what it typed and tries again. It
+skips the clear if you have sent another message in the meantime, if the handover is gone or Claude has exited. It
+gives up after 10 minutes; your message then stays in the input box and in the handover.
+
+The terminal must send Ctrl+C to the program (GNOME Terminal and most Linux terminals do; copy is Ctrl+Shift+C).
 
 Limits: the focus check is best effort. Focus and title are read in separate calls just before each key, so a
 window switch in between can still catch a key. `xdotool` cannot send keys to a window that is not focused, so

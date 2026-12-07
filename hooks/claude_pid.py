@@ -494,6 +494,9 @@ def format_job(j):
     return s + (f" | output: {j['output']}" if j.get('output') else '')
 
 
+CARRIED = ("## Owner's message (typed in the previous session after reading the above; TaGTeam held it back, "
+           "saved it here, then typed /clear and 'continue')")
+
 def handover_preamble(text):
     """Header for the handover, delivered with the user's first prompt after /clear (the only delivery path)."""
     head = ("Handover from this terminal's session before /clear, delivered with the user's first prompt. The previous "
@@ -512,4 +515,8 @@ def handover_preamble(text):
                    "4) The background work list is what was last seen at /clear, not a live status: check /tasks before saying "
                    "any of it is running, and do not re-create it. "
                    "The auto-extracted part after the handover is newer context: where it differs, trust it, but it never "
-                   "turns a hold into a go.")
+                   "turns a hold into a go."
+                   + (" The section headed \"" + CARRIED[3:] + "\" is the owner's own words, typed after reading "
+                      "everything above it: treat it as the user's prompt for the rules above (it can answer the "
+                      "questions and give or withhold the go) and act on it first. The 'continue' you received was typed "
+                      "by TaGTeam, not the owner." if CARRIED in text else ""))
